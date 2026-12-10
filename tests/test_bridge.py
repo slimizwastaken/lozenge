@@ -1,0 +1,103 @@
+import json
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import bridge
+from pynicotine.transfers import TransferStatus
+
+
+class Transfer(SimpleNamespace):
+    __hash__ = object.__hash__
+
+
+class BridgeTests(unittest.TestCase):
+    def setUp(self):
+        bridge._pending.clear()
+        bridge._transfer_notes.clear()
+        bridge._transfer_statuses.clear()
+        bridge._folder_downloads.clear()
+        bridge._save_due = None
+        bridge._login_rejected = False
+        bridge._want_connection = False
+        self.transfer = Transfer(username="peer", virtual_path="Music\\track.flac", status=TransferStatus.QUEUED,
+                                        size=100, current_byte_offset=20, speed=0, time_left=0, queue_position=0)
+        self.downloads = SimpleNamespace(transfers={"peerMusic\\track.flac": self.transfer}, abort_downloads=self.abort)
+        self.core = SimpleNamespace(downloads=self.downloads)
+
+    def abort(self, transfers, status):
+        for transfer in transfers:
+            transfer.status = status
+
+    def message(self, reason):
+        return SimpleNamespace(username="peer", file_path="Music\\track.flac", reason=reason)
+
+    def event(self):
+        return json.loads(bridge._pending[-1])
+
+    def test_full_queue_stays_queued_with_explanation(self):
+        with patch.object(bridge, "core", self.core):
+            bridge._upload_denied(self.message("Too many files"))
+        self.assertEqual(self.event()["status"], "Queued")
+        self.assertEqual(self.event()["detail"], "Queue full. Waiting for a slot.")
+
+    def test_ban_pauses_and_explains_without_automatic_retry(self):
+        with patch.object(bridge, "core", self.core):
+            bridge._upload_denied(self.message("Banned (private shares)"))
+        self.assertEqual(self.transfer.status, TransferStatus.PAUSED)
+        self.assertEqual(self.event()["status"], "Banned")
+        self.assertEqual(self.event()["detail"], "This user has banned you.")
+
+    def test_manual_disconnect_and_rejection_are_not_reconnects(self):
+        bridge._disconnect(SimpleNamespace(manual_disconnect=False))
+        self.assertEqual(self.event()["state"], "Reconnecting")
+        bridge._disconnect(SimpleNamespace(manual_disconnect=True))
+        self.assertEqual(self.event()["state"], "Disconnected")
+        bridge._login(SimpleNamespace(success=False))
+        bridge._disconnect(SimpleNamespace(manual_disconnect=True))
+        self.assertEqual(self.event()["state"], "Login rejected")
+
+    def test_status_change_schedules_download_persistence(self):
+        with patch.object(bridge, "core", self.core), patch.object(bridge.time, "monotonic", return_value=10):
+            bridge._transfer(self.transfer, False, "download")
+        self.assertEqual(bridge._save_due, 11)
+
+    def test_pending_reconnect_respects_manual_disconnect(self):
+        core = SimpleNamespace(connect=Mock())
+        with patch.object(bridge, "core", core):
+            bridge._reconnect(None)
+            core.connect.assert_not_called()
+            bridge._want_connection = True
+            bridge._reconnect(None)
+            core.connect.assert_called_once()
+
+    def test_folder_response_enqueues_files_and_preserves_subfolders(self):
+        downloads = SimpleNamespace(
+            _requested_folders={},
+            get_folder_destination=Mock(side_effect=lambda user, folder, root_folder_path: "/downloads/" + folder.replace("Music\\", "").replace("\\", "/")),
+            enqueue_download=Mock(),
+        )
+        song = SimpleNamespace(path="song.flac", size=123, attributes="metadata")
+        nested_song = SimpleNamespace(path="other.flac", size=456, attributes="metadata")
+        message = SimpleNamespace(username="peer", folder_path="Music\\Album", folders=[
+            ("Music\\Album", [song]), ("Music\\Album\\Disc 2", [nested_song]),
+            ("Music\\Unrelated", [song]),
+        ])
+        bridge._folder_downloads[("peer", message.folder_path)] = message.folder_path
+        with patch.object(bridge, "core", SimpleNamespace(downloads=downloads)):
+            bridge._folder_contents(message)
+        self.assertEqual(downloads.enqueue_download.call_count, 2)
+        downloads.enqueue_download.assert_any_call("peer", "Music\\Album\\song.flac", folder_path="/downloads/Album", size=123, file_attributes="metadata")
+        downloads.enqueue_download.assert_any_call("peer", "Music\\Album\\Disc 2\\other.flac", folder_path="/downloads/Album/Disc 2", size=456, file_attributes="metadata")
+
+    def test_empty_folder_waits_for_nicotine_legacy_retry(self):
+        message = SimpleNamespace(username="peer", folder_path="Music\\Album", folders=[])
+        bridge._folder_downloads[("peer", message.folder_path)] = message.folder_path
+        downloads = SimpleNamespace(_requested_folders={"peer": {message.folder_path: object()}})
+        with patch.object(bridge, "core", SimpleNamespace(downloads=downloads)):
+            bridge._folder_contents(message)
+        self.assertIn(("peer", message.folder_path), bridge._folder_downloads)
+
+
+if __name__ == "__main__":
+    unittest.main()
