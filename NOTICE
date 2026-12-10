@@ -1,0 +1,9 @@
+Soulseek for Android
+
+This project includes the Python protocol core from Nicotine+
+(https://github.com/nicotine-plus/nicotine-plus), copyright the Nicotine+
+contributors and licensed under GPL-3.0-or-later. Its source is included as
+a Git submodule; see its individual source headers and COPYING file.
+
+Neo Store (https://github.com/NeoApplications/Neo-Store) was consulted as a
+design and structure reference. It is not incorporated into this project.
