@@ -1,0 +1,328 @@
+import json
+import os
+import time
+from collections import deque
+from queue import SimpleQueue
+
+from pynicotine.config import Config, config
+from pynicotine.core import core
+from pynicotine.events import events
+from pynicotine.search import SearchMode
+from pynicotine.shares import Scanner
+from pynicotine.slskmessages import TransferRejectReason
+from pynicotine.transfers import TransferStatus
+
+_pending = deque()
+_original_write = Config.write_configuration
+_transfer_statuses = {}
+_transfer_notes = {}
+_save_due = None
+_login_rejected = False
+_want_connection = False
+_folder_downloads = {}
+
+
+def _safe_write(self):
+    server = self.sections.get("server", {})
+    login, password = server.get("login", ""), server.get("passw", "")
+    try:
+        server["login"] = server["passw"] = ""
+        _original_write(self)
+    finally:
+        server["login"], server["passw"] = login, password
+
+
+def _send(kind, **values):
+    _pending.append(json.dumps({"kind": kind, **values}))
+
+
+def _login(message):
+    global _login_rejected, _want_connection
+    _login_rejected = not message.success
+    if _login_rejected:
+        _want_connection = False
+    _send("connection", state="Connected" if message.success else "Login rejected")
+
+
+def _disconnect(message):
+    global _want_connection
+    if message.manual_disconnect:
+        _want_connection = False
+    if _folder_downloads:
+        _folder_downloads.clear()
+        _send("error", message="Folder download interrupted. Please try again.")
+    state = "Login rejected" if _login_rejected else "Disconnected" if message.manual_disconnect else "Reconnecting"
+    _send("connection", state=state)
+
+
+def _reconnect(_message):
+    if _want_connection:
+        _send("connection", state="Reconnecting")
+        core.connect()
+
+
+def _search_result(message):
+    files = [{"path": item.path, "size": item.size, "bitrate": item.attributes.bitrate,
+              "duration": item.attributes.length} for item in message.public_files]
+    _send("search_result", user=message.username, token=message.token, files=files,
+          slot=message.slot_available, upload_speed=message.upload_speed, queued=message.num_queued_uploads)
+
+
+def _stats(download_bandwidth=0, upload_bandwidth=0, **_unused):
+    _send("speed", download=download_bandwidth, upload=upload_bandwidth)
+
+
+def _browse_result(message):
+    folders = [{"path": path, "files": [{"path": item.path, "size": item.size} for item in files]}
+               for path, files in message.public_folders]
+    _send("browse", user=message.username, folders=folders)
+
+
+def _browse_failed(username, *_args, **_kwargs):
+    _send("browse_failed", user=username)
+
+
+def _folder_contents(message):
+    key = (message.username, message.folder_path)
+    root = _folder_downloads.get(key)
+    if root is None:
+        return
+    if not message.folders and message.folder_path in core.downloads._requested_folders.get(message.username, {}):
+        return
+    del _folder_downloads[key]
+    count = 0
+    for folder, files in message.folders:
+        if folder != root and not folder.startswith(root + "\\"):
+            continue
+        destination = core.downloads.get_folder_destination(message.username, folder, root_folder_path=root)
+        for item in files:
+            if not item.path or "\\" in item.path or "/" in item.path:
+                continue
+            core.downloads.enqueue_download(message.username, folder + "\\" + item.path,
+                                            folder_path=destination, size=item.size, file_attributes=item.attributes)
+            count += 1
+    if not count:
+        _send("error", message="No files were returned for this folder.")
+
+
+def _folder_failed(username, folder_path, is_offline=False):
+    if _folder_downloads.pop((username, folder_path), None) is not None:
+        _send("error", message="Could not load the folder. Check the connection and try again.")
+
+
+def _transfer(transfer, _update_parent, direction):
+    global _save_due
+    key = (direction, transfer.username, transfer.virtual_path)
+    status = str(transfer.status or "")
+    if _transfer_statuses.get(key) != status:
+        _transfer_statuses[key] = status
+        if direction == "download" and _save_due is None:
+            _save_due = time.monotonic() + 1
+    note = _transfer_notes.get(key, "")
+    if note == "Queue full. Waiting for a slot." and status != TransferStatus.QUEUED:
+        _transfer_notes.pop(key, None)
+        note = ""
+    local_path = ""
+    if direction == "download" and transfer.status == "Finished":
+        local_path, exists = core.downloads.get_complete_download_file_path(
+            transfer.username, transfer.virtual_path, transfer.size, transfer.folder_path)
+        if not exists:
+            local_path = ""
+    _send("transfer", direction=direction, user=transfer.username, path=transfer.virtual_path,
+          status="Banned" if note == "This user has banned you." and status == TransferStatus.PAUSED else status,
+          detail=note, size=transfer.size, transferred=transfer.current_byte_offset or 0,
+          speed=transfer.speed or 0, eta=transfer.time_left or 0, position=transfer.queue_position or 0,
+          local_path=local_path)
+
+
+def _upload_denied(message):
+    transfer = core.downloads.transfers.get(message.username + message.file_path)
+    if transfer is None:
+        return
+    reason = message.reason or ""
+    key = ("download", message.username, message.file_path)
+    if reason in (TransferRejectReason.TOO_MANY_FILES, TransferRejectReason.TOO_MANY_MEGABYTES) or reason.startswith("User limit of"):
+        _transfer_notes[key] = "Queue full. Waiting for a slot."
+    elif reason.casefold().startswith("banned"):
+        _transfer_notes[key] = "This user has banned you."
+        core.downloads.abort_downloads({transfer: None}, status=TransferStatus.PAUSED)
+    else:
+        _transfer_notes.pop(key, None)
+    _transfer(transfer, False, "download")
+
+
+class _ScannerPipe:
+    def __init__(self):
+        self.queue = SimpleQueue()
+
+    def send(self, value):
+        self.queue.put(value)
+
+    def close(self):
+        self.queue.put(None)
+
+    def recv(self):
+        value = self.queue.get()
+        if value is None:
+            raise EOFError
+        return value
+
+
+class _CompletedScanner:
+    def join(self):
+        pass
+
+
+def _initialize_empty_shares():
+    shares = core.shares
+    pipe = _ScannerPipe()
+    scanner = Scanner(pipe, shares.get_shared_folders(), shares.share_db_paths, init=True, rescan=True,
+                      share_filters=config.sections["transfers"]["share_filters"])
+    scanner.run()
+    successful = shares._process_scanner(_CompletedScanner(), pipe)
+    events.emit("shares-ready", successful)
+    return successful
+
+
+def initialize(config_dir, data_dir, download_dir):
+    os.makedirs(config_dir, exist_ok=True)
+    os.makedirs(data_dir, exist_ok=True)
+    os.makedirs(download_dir, exist_ok=True)
+    Config.write_configuration = _safe_write
+    config.set_config_file(os.path.join(config_dir, "config"))
+    config.set_data_folder(data_dir)
+    core.init_components(enabled_components={
+        "network_thread", "shares", "users", "network_filter", "statistics", "search",
+        "downloads", "uploads", "userbrowse", "buddies", "pluginhandler"
+    }, isolated_mode=True)
+    events.disconnect("server-reconnect", core._server_reconnect)
+    config.sections["transfers"]["downloaddir"] = download_dir
+    config.sections["transfers"]["incompletedir"] = os.path.join(data_dir, "incomplete")
+    for name, callback in (("server-login", _login), ("server-disconnect", _disconnect), ("server-reconnect", _reconnect),
+                           ("file-search-response", _search_result), ("set-connection-stats", _stats),
+                           ("shared-file-list-response", _browse_result), ("shared-file-list-failed", _browse_failed),
+                           ("upload-denied", _upload_denied), ("folder-contents-response", _folder_contents),
+                           ("folder-contents-failed", _folder_failed)):
+        events.connect(name, callback)
+    events.connect("update-download", lambda transfer, parent: _transfer(transfer, parent, "download"))
+    events.connect("update-upload", lambda transfer, parent: _transfer(transfer, parent, "upload"))
+    events.connect("abort-download", lambda transfer, _status, parent: _transfer(transfer, parent, "download"))
+    events.connect("abort-upload", lambda transfer, _status, parent: _transfer(transfer, parent, "upload"))
+    core.cli_rescanning = True
+    core.start()
+    if not _initialize_empty_shares():
+        raise RuntimeError("Unable to initialize shared files")
+    for direction, manager in (("download", core.downloads), ("upload", core.uploads)):
+        for transfer in manager.transfers.values():
+            _transfer(transfer, False, direction)
+    _send("connection", state="Disconnected")
+
+
+def poll():
+    global _save_due
+    events.process_thread_events()
+    if _save_due is not None and time.monotonic() >= _save_due:
+        _save_due = None
+        try:
+            core.downloads._save_transfers()
+        except OSError:
+            _send("error", message="Could not save downloads. Check available storage.")
+    result = list(_pending)
+    _pending.clear()
+    return result
+
+
+def connect(username, password):
+    global _login_rejected, _want_connection
+    _login_rejected = False
+    _want_connection = True
+    config.sections["server"]["login"] = username
+    config.sections["server"]["passw"] = password
+    _send("connection", state="Connecting")
+    core.connect()
+
+
+def disconnect():
+    global _login_rejected, _want_connection
+    _login_rejected = False
+    _want_connection = False
+    core.disconnect()
+    _send("connection", state="Disconnected")
+
+
+def search(query):
+    core.search.do_search(query, SearchMode.GLOBAL)
+    _send("search_started", token=core.search._token)
+
+
+def download(user, path, size):
+    core.downloads.enqueue_download(user, path, size=int(size))
+
+
+def download_folder(user, path, root):
+    key = (user, path)
+    if key in _folder_downloads:
+        return
+    _folder_downloads[key] = root
+    core.downloads.request_folder(user, path)
+
+
+def transfer_action(direction, user, path, action):
+    if action in ("retry", "cancel"):
+        _transfer_notes.pop((direction, user, path), None)
+    manager = core.downloads if direction == "download" else core.uploads
+    transfer = manager.transfers.get(user + path)
+    if transfer is None:
+        raise ValueError("Transfer is no longer available")
+    if action == "pause":
+        if direction == "download":
+            manager.abort_downloads({transfer: None}, status=TransferStatus.PAUSED)
+        else:
+            manager.abort_uploads({transfer: None}, status=TransferStatus.PAUSED)
+    elif action == "cancel":
+        if direction == "download":
+            manager.abort_downloads({transfer: None}, status=TransferStatus.CANCELLED)
+        else:
+            manager.abort_uploads({transfer: None}, status=TransferStatus.CANCELLED)
+    elif action == "retry":
+        if direction == "download":
+            manager.retry_download(transfer)
+        else:
+            manager.retry_upload(transfer)
+    _transfer(transfer, False, direction)
+
+
+def browse(user):
+    core.userbrowse.browse_user(user, new_request=True)
+
+
+def set_limits(download_limit, upload_limit):
+    for name, value in (("download", int(download_limit)), ("upload", int(upload_limit))):
+        config.sections["transfers"][f"{name}limit"] = value
+        config.sections["transfers"][f"use_{name}_speed_limit"] = "primary" if value else "unlimited"
+    core.downloads.update_transfer_limits()
+    core.uploads.update_transfer_limits()
+    config.write_configuration()
+
+
+def set_share(folder):
+    previous = config.sections["transfers"]["shared"]
+    core.shares.close_shares(core.shares.share_dbs)
+    config.sections["transfers"]["shared"] = [("Shared", folder)]
+    try:
+        if not _initialize_empty_shares():
+            raise RuntimeError("Unable to scan the shared folder")
+    except Exception:
+        config.sections["transfers"]["shared"] = previous
+        _initialize_empty_shares()
+        raise
+    config.write_configuration()
+    _send("share_ready")
+
+
+def shutdown():
+    core.quit()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and events.process_thread_events():
+        time.sleep(0.1)
+    config.sections["server"]["login"] = config.sections["server"]["passw"] = ""

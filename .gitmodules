@@ -1,0 +1,3 @@
+[submodule "nicotine-plus"]
+	path = nicotine-plus
+	url = https://github.com/nicotine-plus/nicotine-plus.git

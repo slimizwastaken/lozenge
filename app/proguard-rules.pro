@@ -1,0 +1,2 @@
+-keep class com.chaquo.python.** { *; }
+-keep class org.soulseek.app.PythonBridge { *; }
