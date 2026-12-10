@@ -1,0 +1,6 @@
+<animated-vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:drawable="@drawable/splash_icon">
+    <target android:name="bar_left" android:animation="@animator/splash_bar_left" />
+    <target android:name="bar_middle" android:animation="@animator/splash_bar_middle" />
+    <target android:name="bar_right" android:animation="@animator/splash_bar_right" />
+</animated-vector>

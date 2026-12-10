@@ -1,4 +1,4 @@
-package org.soulseek.app
+package io.github.slimizwastaken.lozenge
 
 import android.text.format.Formatter
 import androidx.compose.foundation.horizontalScroll

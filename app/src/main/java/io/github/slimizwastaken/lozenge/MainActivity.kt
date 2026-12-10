@@ -1,6 +1,6 @@
 @file:OptIn(androidx.compose.material3.ExperimentalMaterial3ExpressiveApi::class)
 
-package org.soulseek.app
+package io.github.slimizwastaken.lozenge
 
 import android.Manifest
 import android.content.ComponentName
@@ -47,13 +47,16 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= 31) {
+            splashScreen.setOnExitAnimationListener { splash ->
+                splash.animate().alpha(0f).scaleX(0.96f).scaleY(0.96f).setDuration(180)
+                    .withEndAction { splash.remove() }.start()
+            }
+        }
         if (intent?.action == Intent.ACTION_VIEW) incomingLink = intent.dataString
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
-        val intent = Intent(this, SoulseekService::class.java)
-        startForegroundService(intent)
-        bindService(intent, connection, Context.BIND_AUTO_CREATE)
         setContent {
             val context = LocalContext.current
             val dark = isSystemInDarkTheme()
@@ -69,7 +72,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onDestroy() { unbindService(connection); super.onDestroy() }
+    override fun onStart() {
+        super.onStart()
+        val intent = Intent(this, SoulseekService::class.java)
+        startForegroundService(intent)
+        bindService(intent, connection, Context.BIND_AUTO_CREATE)
+    }
+
+    override fun onStop() {
+        unbindService(connection)
+        service = null
+        super.onStop()
+    }
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (intent.action == Intent.ACTION_VIEW) incomingLink = intent.dataString

@@ -1,4 +1,4 @@
-package org.soulseek.app
+package io.github.slimizwastaken.lozenge
 
 import android.content.Context
 import androidx.datastore.core.DataStoreFactory
@@ -6,8 +6,11 @@ import androidx.datastore.core.Serializer
 import androidx.datastore.tink.AeadSerializer
 import com.google.crypto.tink.Aead
 import com.google.crypto.tink.KeyTemplates
+import com.google.crypto.tink.LegacyKeysetSerialization
 import com.google.crypto.tink.aead.AeadConfig
+import com.google.crypto.tink.integration.android.AndroidKeystoreKmsClient
 import com.google.crypto.tink.integration.android.AndroidKeysetManager
+import com.google.crypto.tink.integration.android.SharedPrefKeysetReader
 import java.io.InputStream
 import java.io.OutputStream
 import kotlinx.coroutines.flow.Flow
@@ -48,11 +51,17 @@ class SettingsStore(context: Context) {
     }
     private val store = run {
         AeadConfig.register()
-        val aead = AndroidKeysetManager.Builder()
+        val masterKeyUri = "android-keystore://soulseek_settings_key"
+        val masterAead = AndroidKeystoreKmsClient.getOrGenerateNewAeadKey(masterKeyUri)
+        AndroidKeysetManager.Builder()
             .withSharedPref(context, "soulseek_keyset", "soulseek_keys")
             .withKeyTemplate(KeyTemplates.get("AES256_GCM"))
-            .withMasterKeyUri("android-keystore://soulseek_settings_key")
-            .build().keysetHandle.getPrimitive(Aead::class.java)
+            .withMasterKeyUri(masterKeyUri)
+            .build()
+        val keyset = LegacyKeysetSerialization.parseEncryptedKeyset(
+            SharedPrefKeysetReader(context, "soulseek_keyset", "soulseek_keys"), masterAead, byteArrayOf()
+        )
+        val aead = keyset.getPrimitive(Aead::class.java)
         DataStoreFactory.create(serializer = AeadSerializer(aead, SettingsSerializer, "soulseek-settings-v1".encodeToByteArray()),
             produceFile = { context.filesDir.resolve("settings.enc") })
     }

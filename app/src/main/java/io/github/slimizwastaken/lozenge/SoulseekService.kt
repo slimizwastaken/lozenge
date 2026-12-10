@@ -1,4 +1,4 @@
-package org.soulseek.app
+package io.github.slimizwastaken.lozenge
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -53,12 +53,15 @@ class SoulseekService : Service() {
     private var searchTimeout: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wakeLockJob: Job? = null
+    private var foregroundActive = false
 
     override fun onCreate() {
         super.onCreate()
         val manager = getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannel(NotificationChannel("soulseek", "Soulseek connection", NotificationManager.IMPORTANCE_LOW))
+        manager.createNotificationChannel(NotificationChannel("soulseek", getString(R.string.connection_channel), NotificationManager.IMPORTANCE_LOW))
+        manager.cancel(2)
         startForeground(1, notification())
+        foregroundActive = true
         bridge = PythonBridge(applicationContext)
         scope.launch {
             try {
@@ -72,17 +75,18 @@ class SoulseekService : Service() {
                         if (value.autoConnect && value.username.isNotBlank() && value.password.isNotEmpty()) bridge.connect(value.username, value.password)
                     }
                     mutableTransfers.value.forEach { exportFinished(it, value) }
+                    stopIfIdle()
                 }
             } catch (error: Exception) {
                 mutableSettingsMessage.value = "Encrypted settings unavailable: ${error.message}"
             }
         }
-        scope.launch { bridge.state.collect { connection = it.state; manager.notify(1, notification()) } }
+        scope.launch { bridge.state.collect { connection = it.state; if (foregroundActive) manager.notify(1, notification()); stopIfIdle() } }
         scope.launch {
             bridge.events.collect { event ->
                 if (event is SoulseekEvent.Speed) {
                     speed = "${event.download} B/s down · ${event.upload} B/s up"
-                    manager.notify(1, notification())
+                    if (foregroundActive) manager.notify(1, notification())
                 }
                 when (event) {
                     is SoulseekEvent.SearchStarted -> mutableSearch.value = SearchState(token = event.token, searching = true)
@@ -100,6 +104,7 @@ class SoulseekService : Service() {
                         } + event
                         updateWakeLock()
                         mutableSettings.value?.let { exportFinished(event, it) }
+                        stopIfIdle()
                     }
                     SoulseekEvent.ShareReady -> {
                         val uri = pendingShare
@@ -157,6 +162,11 @@ class SoulseekService : Service() {
         scope.launch {
             try {
                 checkNotNull(settingsStore) { "Encrypted settings are not ready" }.update { it.copy(username = username, password = password, autoConnect = true) }
+                startForegroundService(Intent(this@SoulseekService, SoulseekService::class.java))
+                if (!foregroundActive) {
+                    startForeground(1, notification())
+                    foregroundActive = true
+                }
                 bridge.connect(username, password)
             } catch (error: Exception) { mutableSettingsMessage.value = "Could not save account securely: ${error.message}" }
         }
@@ -188,6 +198,17 @@ class SoulseekService : Service() {
                 }
             }
         }
+    }
+
+    private fun stopIfIdle() {
+        val settings = mutableSettings.value ?: return
+        if (settings.autoConnect || connection !in setOf("Disconnected", "Login rejected")) return
+        if (mutableTransfers.value.any { it.status == "Transferring" }) return
+        if (foregroundActive) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            foregroundActive = false
+        }
+        stopSelf()
     }
 
     fun updateLimits(download: Int, upload: Int) {
@@ -241,7 +262,7 @@ class SoulseekService : Service() {
         val intent = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, "soulseek")
             .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle("Soulseek · $connection")
+            .setContentTitle("${getString(R.string.app_name)} · $connection")
             .setContentText(speed)
             .setContentIntent(intent)
             .setOngoing(true)
@@ -249,8 +270,32 @@ class SoulseekService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
-    override fun onTimeout(startId: Int, fgsType: Int) { stopSelf(startId) }
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!foregroundActive) {
+            startForeground(1, notification())
+            foregroundActive = true
+            stopIfIdle()
+        }
+        return START_STICKY
+    }
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        bridge.disconnect()
+        wakeLockJob?.cancel()
+        wakeLockJob = null
+        wakeLock?.let { if (it.isHeld) it.release() }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        foregroundActive = false
+        val intent = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val reminder = Notification.Builder(this, "soulseek")
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentTitle(getString(R.string.app_name))
+            .setContentText("Transfers paused. Open Lozenge to resume.")
+            .setContentIntent(intent)
+            .setAutoCancel(true)
+            .build()
+        getSystemService(NotificationManager::class.java).notify(2, reminder)
+        stopSelf(startId)
+    }
     override fun onDestroy() {
         wakeLockJob?.cancel()
         wakeLock?.let { if (it.isHeld) it.release() }

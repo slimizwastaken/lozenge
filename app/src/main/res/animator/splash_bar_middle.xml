@@ -1,0 +1,10 @@
+<objectAnimator xmlns:android="http://schemas.android.com/apk/res/android"
+    android:propertyName="scaleY" android:duration="600" android:valueType="floatType">
+    <propertyValuesHolder android:propertyName="scaleY">
+        <keyframe android:fraction="0" android:value="1" />
+        <keyframe android:fraction="0.25" android:value="1.15" />
+        <keyframe android:fraction="0.5" android:value="0.55" />
+        <keyframe android:fraction="0.75" android:value="1.1" />
+        <keyframe android:fraction="1" android:value="1" />
+    </propertyValuesHolder>
+</objectAnimator>

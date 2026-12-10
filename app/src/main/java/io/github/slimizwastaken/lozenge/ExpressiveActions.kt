@@ -1,4 +1,4 @@
-package org.soulseek.app
+package io.github.slimizwastaken.lozenge
 
 import androidx.compose.material3.*
 import androidx.compose.animation.core.animateFloatAsState

@@ -1,4 +1,4 @@
-package org.soulseek.app
+package io.github.slimizwastaken.lozenge
 
 import android.content.Context
 import android.os.Handler
@@ -27,25 +27,31 @@ sealed interface SoulseekEvent {
 }
 
 class PythonBridge(context: Context) {
-    private val thread = HandlerThread("soulseek-events").apply { start() }
-    private val handler = Handler(thread.looper)
+    companion object {
+        private val thread = HandlerThread("soulseek-events").apply { start() }
+        private val handler = Handler(thread.looper)
+        private var coreUnavailable = false
+    }
     private val mutableEvents = MutableSharedFlow<SoulseekEvent>(replay = 64, extraBufferCapacity = 512)
     val events = mutableEvents.asSharedFlow()
     private val mutableState = MutableStateFlow<SoulseekEvent.Connection>(SoulseekEvent.Connection("Starting"))
     val state = mutableState.asStateFlow()
     private var module: PyObject? = null
     private var running = true
+    private val pendingEvents = ArrayDeque<SoulseekEvent>()
 
     init {
         handler.post {
             try {
+                check(!coreUnavailable) { "Python core could not shut down; restart the app process" }
                 if (!Python.isStarted()) Python.start(AndroidPlatform(context.applicationContext))
                 module = Python.getInstance().getModule("bridge")
                 module!!.callAttr("initialize", context.filesDir.resolve("config").path,
                     context.filesDir.resolve("data").path, context.getExternalFilesDir(null)!!.resolve("downloads").path)
                 pump()
             } catch (error: Exception) {
-                android.util.Log.e("Soulseek", "Initialization failed", error)
+                coreUnavailable = true
+                android.util.Log.e("Lozenge", "Initialization failed", error)
                 mutableState.value = SoulseekEvent.Connection("Initialization failed: ${error.message}")
                 mutableEvents.tryEmit(SoulseekEvent.Error("Initialization failed: ${error.message}"))
             }
@@ -55,10 +61,16 @@ class PythonBridge(context: Context) {
     private fun pump() {
         if (!running) return
         try {
-            module!!.callAttr("poll").asList().forEach { item ->
+            while (pendingEvents.isNotEmpty() && mutableEvents.tryEmit(pendingEvents.first())) {
+                val event = pendingEvents.removeFirst()
+                if (event is SoulseekEvent.Connection) mutableState.value = event
+            }
+            if (pendingEvents.isEmpty() && mutableEvents.subscriptionCount.value > 0) {
+                module!!.callAttr("poll").asList().forEach { item ->
+                try {
                 val json = JSONObject(item.toString())
                 val event = when (json.getString("kind")) {
-                    "connection" -> SoulseekEvent.Connection(json.getString("state")).also { mutableState.value = it }
+                    "connection" -> SoulseekEvent.Connection(json.getString("state"))
                     "search_started" -> SoulseekEvent.SearchStarted(json.getInt("token"))
                     "search_result" -> {
                         val files = json.getJSONArray("files")
@@ -87,12 +99,16 @@ class PythonBridge(context: Context) {
                     "error" -> SoulseekEvent.Error(json.getString("message"))
                     else -> SoulseekEvent.Error("Unknown event")
                 }
-                kotlinx.coroutines.runBlocking { mutableEvents.emit(event) }
+                pendingEvents.addLast(event)
+                } catch (error: Exception) {
+                    pendingEvents.addLast(SoulseekEvent.Error("Event processing failed: ${error.message}"))
+                }
+                }
             }
         } catch (error: Exception) {
-            mutableEvents.tryEmit(SoulseekEvent.Error("Event processing failed: ${error.message}"))
+            if (pendingEvents.isEmpty()) pendingEvents.addLast(SoulseekEvent.Error("Event processing failed: ${error.message}"))
         }
-        handler.postDelayed({ pump() }, 100)
+        handler.postDelayed({ pump() }, if (pendingEvents.isEmpty()) 100 else 10)
     }
 
     private fun call(name: String, vararg args: String) {
@@ -117,9 +133,11 @@ class PythonBridge(context: Context) {
 
     fun close() {
         handler.post {
-            try { module?.callAttr("shutdown") } finally {
-                running = false
-                thread.quitSafely()
+            running = false
+            try { module?.callAttr("shutdown") }
+            catch (error: Exception) {
+                coreUnavailable = true
+                android.util.Log.e("Lozenge", "Python shutdown failed", error)
             }
         }
     }

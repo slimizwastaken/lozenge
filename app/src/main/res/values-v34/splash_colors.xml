@@ -1,0 +1,4 @@
+<resources>
+    <color name="splash_surface">@android:color/system_surface_light</color>
+    <color name="splash_primary">@android:color/system_primary_light</color>
+</resources>

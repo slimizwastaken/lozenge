@@ -5,10 +5,10 @@ plugins {
 }
 
 android {
-    namespace = "org.soulseek.app"
+    namespace = "io.github.slimizwastaken.lozenge"
     compileSdk = 36
     defaultConfig {
-        applicationId = "org.soulseek.app"
+        applicationId = "io.github.slimizwastaken.lozenge"
         minSdk = 26
         targetSdk = 36
         versionCode = 1

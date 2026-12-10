@@ -1,6 +1,6 @@
-# Soulseek for Android
+# Lozenge
 
-A Kotlin and Jetpack Compose Soulseek client using the Nicotine+ Python core. The app supports Android 8.0 and later on arm64 devices.
+Lozenge is a Kotlin and Jetpack Compose Soulseek client using the Nicotine+ Python core. The app supports Android 8.0 and later on arm64 devices.
 
 ## Screenshots
 

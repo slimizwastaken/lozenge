@@ -1,4 +1,4 @@
-package org.soulseek.app
+package io.github.slimizwastaken.lozenge
 
 import android.content.Intent
 import android.net.Uri
@@ -12,6 +12,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -27,6 +28,8 @@ fun SettingsScreen(service: SoulseekService?) {
     var downloadLimit by remember { mutableStateOf("0") }
     var uploadLimit by remember { mutableStateOf("0") }
     var folderError by remember { mutableStateOf<String?>(null) }
+    var pendingDownloadUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingShareUri by remember { mutableStateOf<Uri?>(null) }
     var loaded by remember { mutableStateOf(false) }
     LaunchedEffect(settings) {
         if (!loaded && settings != null) {
@@ -46,10 +49,16 @@ fun SettingsScreen(service: SoulseekService?) {
         false
     }
     val downloadPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null && persist(uri)) service?.setDownloadFolder(uri)
+        if (uri != null && persist(uri)) pendingDownloadUri = uri
     }
     val sharePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null && persist(uri)) service?.setShareFolder(uri)
+        if (uri != null && persist(uri)) pendingShareUri = uri
+    }
+    LaunchedEffect(service, pendingDownloadUri, pendingShareUri) {
+        if (service != null) {
+            pendingDownloadUri?.let { service.setDownloadFolder(it); pendingDownloadUri = null }
+            pendingShareUri?.let { service.setShareFolder(it); pendingShareUri = null }
+        }
     }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Spacer(Modifier.height(8.dp))
@@ -86,6 +95,9 @@ fun SettingsScreen(service: SoulseekService?) {
                 enabled = downloadLimit.toIntOrNull() != null && uploadLimit.toIntOrNull() != null) { Text("Save limits") }
         }
         (folderError ?: message)?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        HorizontalDivider()
+        Text(stringResource(R.string.app_name), style = MaterialTheme.typography.titleMedium)
+        Text("A Soulseek client powered by Nicotine+", style = MaterialTheme.typography.bodySmall)
         Spacer(Modifier.height(16.dp))
     }
 }

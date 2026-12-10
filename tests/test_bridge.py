@@ -1,4 +1,8 @@
 import json
+import os
+import tempfile
+from queue import SimpleQueue
+from threading import Event, Thread
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -62,6 +66,52 @@ class BridgeTests(unittest.TestCase):
             bridge._transfer(self.transfer, False, "download")
         self.assertEqual(bridge._save_due, 11)
 
+    def test_poll_limits_work_and_preserves_remaining_events(self):
+        queued = SimpleQueue()
+        for number in range(300):
+            queued.put(("test", (number,), {}))
+        fake_events = SimpleNamespace(_thread_events=queued, emit=lambda _name, number: bridge._send("test", number=number))
+        with patch.object(bridge, "events", fake_events):
+            batches = [bridge.poll(), bridge.poll(), bridge.poll()]
+        self.assertEqual([len(batch) for batch in batches], [128, 128, 44])
+        self.assertEqual([json.loads(item)["number"] for batch in batches for item in batch], list(range(300)))
+
+    def test_full_upstream_queue_applies_backpressure_without_dropping(self):
+        queued = bridge._ThreadEventQueue(capacity=1)
+        first_added = Event()
+        second_added = Event()
+
+        def produce():
+            queued.put_nowait("first")
+            first_added.set()
+            queued.put_nowait("second")
+            second_added.set()
+
+        with patch.object(bridge, "events", SimpleNamespace(_is_active=True)):
+            producer = Thread(target=produce)
+            producer.start()
+            self.assertTrue(first_added.wait(1))
+            self.assertFalse(second_added.wait(0.1))
+            self.assertEqual(queued.get_nowait(), "first")
+            self.assertTrue(second_added.wait(1))
+            self.assertEqual(queued.get_nowait(), "second")
+            producer.join(1)
+        self.assertFalse(producer.is_alive())
+
+    def test_failed_queue_save_keeps_previous_file_and_reports_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "downloads.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("old queue")
+            downloads = SimpleNamespace(_allow_saving_transfers=True, transfers_file_path=path,
+                                        _save_transfers_callback=lambda handle: handle.write("new queue"))
+            with patch.object(bridge, "core", SimpleNamespace(downloads=downloads)), patch.object(bridge.os, "replace", side_effect=OSError("disk full")):
+                self.assertFalse(bridge._persist_downloads())
+            with open(path, encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), "old queue")
+            self.assertEqual(self.event()["kind"], "error")
+            self.assertIsNotNone(bridge._save_due)
+
     def test_pending_reconnect_respects_manual_disconnect(self):
         core = SimpleNamespace(connect=Mock())
         with patch.object(bridge, "core", core):
@@ -84,7 +134,7 @@ class BridgeTests(unittest.TestCase):
             ("Music\\Unrelated", [song]),
         ])
         bridge._folder_downloads[("peer", message.folder_path)] = message.folder_path
-        with patch.object(bridge, "core", SimpleNamespace(downloads=downloads)):
+        with patch.object(bridge, "core", SimpleNamespace(downloads=downloads)), patch.object(bridge, "_persist_downloads"):
             bridge._folder_contents(message)
         self.assertEqual(downloads.enqueue_download.call_count, 2)
         downloads.enqueue_download.assert_any_call("peer", "Music\\Album\\song.flac", folder_path="/downloads/Album", size=123, file_attributes="metadata")

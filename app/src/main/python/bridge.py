@@ -1,8 +1,10 @@
 import json
 import os
+import tempfile
 import time
 from collections import deque
-from queue import SimpleQueue
+from queue import Empty, SimpleQueue
+from threading import BoundedSemaphore, get_ident
 
 from pynicotine.config import Config, config
 from pynicotine.core import core
@@ -20,6 +22,28 @@ _save_due = None
 _login_rejected = False
 _want_connection = False
 _folder_downloads = {}
+
+
+class _ThreadEventQueue:
+    def __init__(self, capacity=4096):
+        self._queue = SimpleQueue()
+        self._slots = BoundedSemaphore(capacity)
+        self._owner = get_ident()
+
+    def put_nowait(self, item):
+        if get_ident() == self._owner:
+            self._queue.put_nowait((False, item))
+            return
+        while not self._slots.acquire(timeout=0.1):
+            if not events._is_active:
+                return
+        self._queue.put_nowait((True, item))
+
+    def get_nowait(self):
+        bounded, item = self._queue.get_nowait()
+        if bounded:
+            self._slots.release()
+        return item
 
 
 def _safe_write(self):
@@ -101,6 +125,8 @@ def _folder_contents(message):
             core.downloads.enqueue_download(message.username, folder + "\\" + item.path,
                                             folder_path=destination, size=item.size, file_attributes=item.attributes)
             count += 1
+    if count:
+        _persist_downloads()
     if not count:
         _send("error", message="No files were returned for this folder.")
 
@@ -185,6 +211,15 @@ def _initialize_empty_shares():
 
 
 def initialize(config_dir, data_dir, download_dir):
+    global _save_due, _login_rejected, _want_connection
+    _pending.clear()
+    _transfer_statuses.clear()
+    _transfer_notes.clear()
+    _folder_downloads.clear()
+    _save_due = None
+    _login_rejected = False
+    _want_connection = False
+    events._thread_events = _ThreadEventQueue()
     os.makedirs(config_dir, exist_ok=True)
     os.makedirs(data_dir, exist_ok=True)
     os.makedirs(download_dir, exist_ok=True)
@@ -218,18 +253,55 @@ def initialize(config_dir, data_dir, download_dir):
     _send("connection", state="Disconnected")
 
 
+def _persist_downloads():
+    global _save_due
+    manager = core.downloads
+    temp_path = None
+    try:
+        if not manager._allow_saving_transfers:
+            raise OSError("Download queue is not ready to save")
+        directory = os.path.dirname(manager.transfers_file_path)
+        os.makedirs(directory, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as handle:
+            temp_path = handle.name
+            manager._save_transfers_callback(handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, manager.transfers_file_path)
+        temp_path = None
+        directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+        _save_due = None
+        return True
+    except OSError:
+        _save_due = time.monotonic() + 5
+        _send("error", message="Could not save downloads. Check available storage.")
+        return False
+    finally:
+        if temp_path is not None:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+
+
 def poll():
     global _save_due
-    events.process_thread_events()
+    if len(_pending) < 128:
+        for _ in range(128):
+            try:
+                event_name, args, kwargs = events._thread_events.get_nowait()
+            except Empty:
+                break
+            events.emit(event_name, *args, **kwargs)
+            if len(_pending) >= 128:
+                break
     if _save_due is not None and time.monotonic() >= _save_due:
-        _save_due = None
-        try:
-            core.downloads._save_transfers()
-        except OSError:
-            _send("error", message="Could not save downloads. Check available storage.")
-    result = list(_pending)
-    _pending.clear()
-    return result
+        _persist_downloads()
+    return [_pending.popleft() for _ in range(min(len(_pending), 128))]
 
 
 def connect(username, password):
@@ -257,6 +329,7 @@ def search(query):
 
 def download(user, path, size):
     core.downloads.enqueue_download(user, path, size=int(size))
+    _persist_downloads()
 
 
 def download_folder(user, path, root):
@@ -290,6 +363,8 @@ def transfer_action(direction, user, path, action):
         else:
             manager.retry_upload(transfer)
     _transfer(transfer, False, direction)
+    if direction == "download":
+        _persist_downloads()
 
 
 def browse(user):
@@ -323,6 +398,13 @@ def set_share(folder):
 def shutdown():
     core.quit()
     deadline = time.monotonic() + 5
-    while time.monotonic() < deadline and events.process_thread_events():
+    while time.monotonic() < deadline and events._is_active:
+        events.process_thread_events()
         time.sleep(0.1)
+    if events._is_active:
+        raise RuntimeError("Nicotine+ shutdown timed out")
+    if events._scheduler_thread is not None:
+        events._scheduler_thread.join(timeout=1)
+        if events._scheduler_thread.is_alive():
+            raise RuntimeError("Nicotine+ scheduler did not stop")
     config.sections["server"]["login"] = config.sections["server"]["passw"] = ""
