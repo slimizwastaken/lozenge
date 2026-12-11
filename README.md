@@ -34,14 +34,13 @@ Gradle copies its `pynicotine` package into `app/build/generated/pythonCore`, ex
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-To build a minified release APK signed with the local Android debug key for device testing:
+To build a minified release APK locally without signing:
 
 ```sh
-./gradlew assembleRelease -PsoulseekDebugSignRelease=true
-adb install -r app/build/outputs/apk/release/app-release.apk
+./gradlew assembleRelease
 ```
 
-Without that property, `assembleRelease` produces an unsigned APK. The debug key is for local testing only; configure a secure release signing process before distributing builds. An APK signed with a different key cannot upgrade an existing installation without uninstalling it, which removes its app data.
+The GitHub Actions release workflow signs its APK with the repository's `LOZENGE_RELEASE_KEYSTORE_BASE64`, `LOZENGE_RELEASE_STORE_PASSWORD`, and `LOZENGE_RELEASE_KEY_PASSWORD` secrets. Keep the matching local keystore backed up securely; a release signed with a different key cannot upgrade an existing installation.
 
 Run the bridge's host-side checks with:
 

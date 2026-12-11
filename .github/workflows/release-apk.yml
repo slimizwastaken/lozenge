@@ -3,8 +3,6 @@ name: Build release APK
 on:
   push:
     branches: [main]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -35,13 +33,26 @@ jobs:
         with:
           packages: 'platforms;android-36 build-tools;36.0.0'
 
+      - name: Decode release keystore
+        env:
+          LOZENGE_RELEASE_KEYSTORE_BASE64: ${{ secrets.LOZENGE_RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          test -n "$LOZENGE_RELEASE_KEYSTORE_BASE64"
+          printf '%s' "$LOZENGE_RELEASE_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/lozenge-release.jks"
+          chmod 600 "$RUNNER_TEMP/lozenge-release.jks"
+
       - name: Build minified release APK
-        run: ./gradlew --no-daemon assembleRelease -PsoulseekDebugSignRelease=true
+        env:
+          LOZENGE_RELEASE_STORE_FILE: ${{ runner.temp }}/lozenge-release.jks
+          LOZENGE_RELEASE_STORE_PASSWORD: ${{ secrets.LOZENGE_RELEASE_STORE_PASSWORD }}
+          LOZENGE_RELEASE_KEY_ALIAS: lozenge
+          LOZENGE_RELEASE_KEY_PASSWORD: ${{ secrets.LOZENGE_RELEASE_KEY_PASSWORD }}
+        run: ./gradlew --no-daemon assembleRelease
 
       - name: Upload release APK artifact
         uses: actions/upload-artifact@v7
         with:
-          name: lozenge-release-apk-debug-signed
+          name: lozenge-release-apk
           path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
           retention-days: 14

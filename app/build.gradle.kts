@@ -4,6 +4,19 @@ plugins {
     id("com.chaquo.python")
 }
 
+val releaseSigningValues = mapOf(
+    "LOZENGE_RELEASE_STORE_FILE" to providers.environmentVariable("LOZENGE_RELEASE_STORE_FILE").orNull,
+    "LOZENGE_RELEASE_STORE_PASSWORD" to providers.environmentVariable("LOZENGE_RELEASE_STORE_PASSWORD").orNull,
+    "LOZENGE_RELEASE_KEY_ALIAS" to providers.environmentVariable("LOZENGE_RELEASE_KEY_ALIAS").orNull,
+    "LOZENGE_RELEASE_KEY_PASSWORD" to providers.environmentVariable("LOZENGE_RELEASE_KEY_PASSWORD").orNull
+)
+val hasReleaseSigningValues = releaseSigningValues.values.any { !it.isNullOrBlank() }
+val hasCompleteReleaseSigningValues = releaseSigningValues.values.all { !it.isNullOrBlank() }
+check(!hasReleaseSigningValues || hasCompleteReleaseSigningValues) {
+    "Release signing requires LOZENGE_RELEASE_STORE_FILE, LOZENGE_RELEASE_STORE_PASSWORD, " +
+        "LOZENGE_RELEASE_KEY_ALIAS, and LOZENGE_RELEASE_KEY_PASSWORD."
+}
+
 android {
     namespace = "io.github.slimizwastaken.lozenge"
     compileSdk = 36
@@ -16,13 +29,23 @@ android {
         ndk { abiFilters += "arm64-v8a" }
     }
     buildFeatures { compose = true }
+    if (hasReleaseSigningValues) {
+        signingConfigs {
+            create("lozengeRelease") {
+                storeFile = file(checkNotNull(releaseSigningValues["LOZENGE_RELEASE_STORE_FILE"]))
+                storePassword = checkNotNull(releaseSigningValues["LOZENGE_RELEASE_STORE_PASSWORD"])
+                keyAlias = checkNotNull(releaseSigningValues["LOZENGE_RELEASE_KEY_ALIAS"])
+                keyPassword = checkNotNull(releaseSigningValues["LOZENGE_RELEASE_KEY_PASSWORD"])
+            }
+        }
+    }
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            if (providers.gradleProperty("soulseekDebugSignRelease").orNull == "true") {
-                signingConfig = signingConfigs.getByName("debug")
+            if (hasReleaseSigningValues) {
+                signingConfig = signingConfigs.getByName("lozengeRelease")
             }
         }
     }
