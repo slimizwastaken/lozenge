@@ -6,6 +6,40 @@ import unittest
 
 
 class BridgeRestartTests(unittest.TestCase):
+    def test_download_completion_keeps_core_running(self):
+        script = """
+import os
+import sys
+import bridge
+from pynicotine.transfers import Transfer
+
+root = sys.argv[1]
+paths = [os.path.join(root, name) for name in ('config', 'data', 'downloads')]
+bridge.initialize(*paths)
+folder = os.path.join(paths[2], 'album')
+os.makedirs(folder)
+incomplete = os.path.join(root, 'incomplete')
+with open(incomplete, 'wb') as handle:
+    handle.write(b'test')
+transfer = Transfer(username='peer', virtual_path='Music\\\\album\\\\track.txt', folder_path=folder, size=4)
+transfer.file_handle = open(incomplete, 'rb')
+bridge.core.downloads.transfers[transfer.username + transfer.virtual_path] = transfer
+queued = [Transfer(username='peer', virtual_path=f'Music\\\\album\\\\queued-{number}.txt',
+                   folder_path=folder, size=4) for number in range(100)]
+for item in queued:
+    bridge.core.downloads.transfers[item.username + item.virtual_path] = item
+    bridge.core.downloads.queued_users[item.username][item.virtual_path] = item
+bridge.events.emit('thread-callback', bridge.core.downloads._finish_transfer, transfer)
+assert transfer.status == 'Finished'
+assert bridge.events._is_active
+assert bridge.core.downloads._allow_saving_transfers
+assert len(bridge.core.downloads.queued_users['peer']) == 100
+assert os.path.isfile(os.path.join(folder, 'track.txt'))
+bridge.shutdown()
+"""
+        with tempfile.TemporaryDirectory() as root:
+            subprocess.run([sys.executable, "-c", script, root], check=True, timeout=30, env=os.environ.copy())
+
     def test_core_can_restart_in_same_process(self):
         script = """
 import os

@@ -227,7 +227,7 @@ def initialize(config_dir, data_dir, download_dir):
     config.set_config_file(os.path.join(config_dir, "config"))
     config.set_data_folder(data_dir)
     core.init_components(enabled_components={
-        "network_thread", "shares", "users", "network_filter", "statistics", "search",
+        "network_thread", "shares", "users", "notifications", "network_filter", "statistics", "search",
         "downloads", "uploads", "userbrowse", "buddies", "pluginhandler"
     }, isolated_mode=True)
     events.disconnect("server-reconnect", core._server_reconnect)
