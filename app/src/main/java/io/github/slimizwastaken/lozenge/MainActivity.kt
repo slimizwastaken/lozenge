@@ -28,6 +28,7 @@ import androidx.compose.material3.*
 import androidx.compose.ui.res.painterResource
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Color
@@ -95,6 +96,7 @@ private enum class Destination(val label: String) { SEARCH("Search"), TRANSFERS(
 @Composable
 private fun SoulseekShell(service: SoulseekService?, incomingLink: String?, consumed: () -> Unit) {
     var selected by rememberSaveable { mutableStateOf(Destination.SEARCH) }
+    val screenState = rememberSaveableStateHolder()
     var browseTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var linkError by remember { mutableStateOf<String?>(null) }
     fun openFolder(folder: RemoteFolder) {
@@ -145,11 +147,13 @@ private fun SoulseekShell(service: SoulseekService?, incomingLink: String?, cons
                 (fadeIn(effects) + slideInHorizontally(spatial) { it / 12 }) togetherWith
                     (fadeOut(effects) + slideOutHorizontally(spatial) { -it / 12 })
             }, label = "screen") { destination ->
-                when (destination) {
-                    Destination.SEARCH -> SearchScreen(service, ::openLink, ::openFolder)
-                    Destination.TRANSFERS -> TransfersScreen(service)
-                    Destination.BROWSE -> BrowseScreen(service, browseTarget) { browseTarget = null }
-                    Destination.SETTINGS -> SettingsScreen(service)
+                screenState.SaveableStateProvider(destination.name) {
+                    when (destination) {
+                        Destination.SEARCH -> SearchScreen(service, ::openLink, ::openFolder)
+                        Destination.TRANSFERS -> TransfersScreen(service)
+                        Destination.BROWSE -> BrowseScreen(service, browseTarget) { browseTarget = null }
+                        Destination.SETTINGS -> SettingsScreen(service)
+                    }
                 }
             }
         }

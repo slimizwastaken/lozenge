@@ -139,6 +139,7 @@ class PythonBridge(context: Context) {
     fun setLimits(download: Int, upload: Int) = call("set_limits", download.toString(), upload.toString())
     fun setShare(path: String) = call("set_share", path)
     fun browse(user: String) = call("browse", user)
+    fun cancelBrowse(user: String) = call("cancel_browse", user)
 
     fun close() {
         handler.post {

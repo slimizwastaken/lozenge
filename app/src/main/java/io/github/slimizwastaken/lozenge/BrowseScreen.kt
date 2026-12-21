@@ -23,7 +23,7 @@ fun BrowseScreen(service: SoulseekService?, target: Pair<String, String>? = null
     var username by rememberSaveable { mutableStateOf("") }
     var path by rememberSaveable { mutableStateOf("") }
     LaunchedEffect(target) {
-        if (target != null) { username = target.first; path = target.second }
+        if (target != null) { username = target.first; path = target.second; consumed() }
     }
     val browse by (service?.browseState ?: remember { MutableStateFlow(BrowseState()) }).collectAsState()
     val context = LocalContext.current
@@ -45,7 +45,10 @@ fun BrowseScreen(service: SoulseekService?, target: Pair<String, String>? = null
             keyboardActions = KeyboardActions(onSearch = { if (username.isNotBlank()) { if (username.trim() != browse.user) { path = ""; consumed() }; service?.browse(username.trim()) } }),
             trailingIcon = { TextButton(onClick = { if (username.trim() != browse.user) { path = ""; consumed() }; service?.browse(username.trim()) }, enabled = username.isNotBlank() && service != null) { Text("Open") } })
         when {
-            browse.error != null -> StateMessage("Unable to browse", browse.error!!)
+            browse.error != null -> {
+                StateMessage("Unable to browse", browse.error!!)
+                OutlinedButton(onClick = { service?.browse(browse.user) }, enabled = service != null) { Text("Retry") }
+            }
             browse.loading -> Column(Modifier.padding(vertical = 24.dp)) {
                 LoadingIndicator(Modifier.size(32.dp)); Spacer(Modifier.height(12.dp)); Text("Loading ${browse.user}'s shares…")
             }

@@ -51,6 +51,7 @@ class SoulseekService : Service() {
     private val exportMutex = Mutex()
     private var pendingShare: String? = null
     private var searchTimeout: Job? = null
+    private var browseTimeout: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wakeLockJob: Job? = null
     private var foregroundActive = false
@@ -135,14 +136,22 @@ class SoulseekService : Service() {
                         failedUri?.let { releaseSharePermission(it, mutableSettings.value?.shareUri.orEmpty()) }
                         mutableSettingsMessage.value = "Could not update shared folder: ${event.message}"
                     }
-                    is SoulseekEvent.Browse -> if (event.user == mutableBrowse.value.user) {
+                    is SoulseekEvent.Browse -> if (event.user == mutableBrowse.value.user && mutableBrowse.value.loading) {
+                        browseTimeout?.cancel()
                         mutableBrowse.value = BrowseState(user = event.user, folders = event.folders, loaded = true)
                     }
-                    is SoulseekEvent.BrowseFailed -> if (event.user == mutableBrowse.value.user) {
+                    is SoulseekEvent.BrowseFailed -> if (event.user == mutableBrowse.value.user && mutableBrowse.value.loading) {
+                        browseTimeout?.cancel()
                         mutableBrowse.value = mutableBrowse.value.copy(loading = false, error = "Could not load this user's shares.")
                     }
                     is SoulseekEvent.Connection -> {
-                        if (event.state != "Connected" && event.state != "Connecting") mutableSearch.value = mutableSearch.value.copy(searching = false)
+                        if (event.state != "Connected" && event.state != "Connecting") {
+                            mutableSearch.value = mutableSearch.value.copy(searching = false)
+                            if (mutableBrowse.value.loading) {
+                                browseTimeout?.cancel()
+                                mutableBrowse.value = mutableBrowse.value.copy(loading = false, error = "Connection interrupted. Please try again.")
+                            }
+                        }
                         if (event.state == "Login rejected") saveSettings { it.copy(autoConnect = false) }
                     }
                     else -> Unit
@@ -166,11 +175,20 @@ class SoulseekService : Service() {
     }
 
     fun browse(user: String) {
+        browseTimeout?.cancel()
         if (bridge.state.value.state != "Connected") {
             mutableBrowse.value = BrowseState(user = user, error = "Connect to Soulseek in Settings to browse.")
         } else {
             mutableBrowse.value = BrowseState(user = user, loading = true)
             bridge.browse(user)
+            browseTimeout = scope.launch {
+                delay(30000)
+                if (mutableBrowse.value.user == user && mutableBrowse.value.loading) {
+                    mutableBrowse.value = mutableBrowse.value.copy(loading = false,
+                        error = "The peer did not return its file list within 30 seconds. Try again.")
+                    bridge.cancelBrowse(user)
+                }
+            }
         }
     }
 

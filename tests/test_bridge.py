@@ -149,8 +149,8 @@ class BridgeTests(unittest.TestCase):
         with patch.object(bridge, "core", SimpleNamespace(downloads=downloads)), patch.object(bridge, "_persist_downloads"):
             bridge._folder_contents(message)
         self.assertEqual(downloads.enqueue_download.call_count, 2)
-        downloads.enqueue_download.assert_any_call("peer", "Music\\Album\\song.flac", folder_path="/downloads/Album", size=123, file_attributes="metadata")
-        downloads.enqueue_download.assert_any_call("peer", "Music\\Album\\Disc 2\\other.flac", folder_path="/downloads/Album/Disc 2", size=456, file_attributes="metadata")
+        downloads.enqueue_download.assert_any_call("peer", "Music\\Album\\song.flac", folder_path="/downloads/Album", size=123, file_attributes="metadata", relocate_existing=True)
+        downloads.enqueue_download.assert_any_call("peer", "Music\\Album\\Disc 2\\other.flac", folder_path="/downloads/Album/Disc 2", size=456, file_attributes="metadata", relocate_existing=True)
 
     def test_empty_folder_waits_for_nicotine_legacy_retry(self):
         message = SimpleNamespace(username="peer", folder_path="Music\\Album", folders=[])

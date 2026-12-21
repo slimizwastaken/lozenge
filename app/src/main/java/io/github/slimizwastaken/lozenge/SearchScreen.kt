@@ -30,6 +30,9 @@ import kotlinx.coroutines.launch
 
 data class RemoteFolder(val user: String, val path: String) {
     val name: String get() = path.substringAfterLast('\\').ifEmpty { "Shared files" }
+    val subtitle: String
+        get() = listOf(user, path.substringBeforeLast('\\', "").substringAfterLast('\\'))
+            .filter { it.isNotEmpty() }.joinToString(" · ")
 }
 
 private data class SearchFolder(
@@ -40,7 +43,7 @@ private data class SearchFolder(
 )
 
 private fun SoulseekEvent.SearchFile.formatName() =
-    path.substringAfterLast('.', "").uppercase(Locale.ROOT).ifEmpty { "FILE" }
+    path.substringAfterLast('\\').substringAfterLast('.', "").uppercase(Locale.ROOT).ifEmpty { "FILE" }
 
 private fun SoulseekEvent.SearchFile.qualityLabel(): String {
     val format = formatName()
@@ -65,7 +68,7 @@ private fun SearchFolder.formatBadge(): String {
 fun StatusPill(text: String, modifier: Modifier = Modifier) {
     Surface(modifier = modifier, shape = MaterialTheme.shapes.extraLarge,
         color = MaterialTheme.colorScheme.secondaryContainer) {
-        Text(text, Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+        Text(text, Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
             style = MaterialTheme.typography.labelMedium)
     }
 }
@@ -85,6 +88,8 @@ fun SearchScreen(service: SoulseekService?, openLink: (String) -> Unit, openFold
     var selected by remember { mutableStateOf<RemoteFolder?>(null) }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    val snackbar = remember { SnackbarHostState() }
+    fun resetList() { listState.requestScrollToItem(0) }
     val focusRequester = remember { FocusRequester() }
     val search by (service?.searchState ?: remember { kotlinx.coroutines.flow.MutableStateFlow(SearchState()) }).collectAsState()
     val connection by (service?.bridge?.state ?: remember { kotlinx.coroutines.flow.MutableStateFlow(SoulseekEvent.Connection("Starting")) }).collectAsState()
@@ -105,13 +110,27 @@ fun SearchScreen(service: SoulseekService?, openLink: (String) -> Unit, openFold
         else groups.sortedBy { it.folder.name.lowercase() }
     }
     val context = LocalContext.current
+    var followTop by rememberSaveable { mutableStateOf(true) }
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
+            if (!scrolling) followTop = listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
+        }
+    }
+    LaunchedEffect(results) {
+        if (followTop && !listState.isScrollInProgress && results.isNotEmpty()) resetList()
+    }
     val atTop by remember { derivedStateOf { listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0 } }
     if (showLink) AlertDialog(onDismissRequest = { showLink = false }, title = { Text("Open Soulseek link") },
         text = { OutlinedTextField(link, { link = it }, singleLine = true, label = { Text("slsk://username/folder") }) },
         confirmButton = { TextButton(onClick = { showLink = false; openLink(link.trim()) }, enabled = link.isNotBlank()) { Text("Open") } },
         dismissButton = { TextButton(onClick = { showLink = false }) { Text("Cancel") } })
     results.firstOrNull { it.folder == selected }?.let { result ->
-        SearchFolderSheet(result, service, onBrowse = { selected = null; openFolder(result.folder) }, onClose = { selected = null })
+        SearchFolderSheet(result, service, onBrowse = { selected = null; openFolder(result.folder) }, onClose = { selected = null },
+            onFolderDownload = {
+                service?.bridge?.downloadFolder(result.folder.user, result.folder.path)
+                selected = null
+                scope.launch { snackbar.showSnackbar("Folder download requested") }
+            })
     }
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
@@ -122,30 +141,36 @@ fun SearchScreen(service: SoulseekService?, openLink: (String) -> Unit, openFold
                 modifier = Modifier.fillMaxWidth().focusRequester(focusRequester),
                 shape = MaterialTheme.shapes.extraLarge, singleLine = true, label = { Text("Search Soulseek") },
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { if (query.isNotBlank()) { selected = null; service?.search(query.trim()) } }),
-                trailingIcon = { TextButton(onClick = { selected = null; service?.search(query.trim()) }, enabled = query.isNotBlank() && service != null) { Text("Go") } })
+                keyboardActions = KeyboardActions(onSearch = { if (query.isNotBlank()) { selected = null; followTop = true; resetList(); service?.search(query.trim()) } }),
+                trailingIcon = { TextButton(onClick = { selected = null; followTop = true; resetList(); service?.search(query.trim()) }, enabled = query.isNotBlank() && service != null) { Text("Go") } })
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Box {
-                    FilterChip(selected = format != "Any format", onClick = { formatMenu = true }, shape = selectionShape(format != "Any format"), label = { Text(format) })
+                    FilterChip(selected = format != "Any format", onClick = { formatMenu = true }, shape = MaterialTheme.shapes.extraLarge, label = { Text(format) })
                     DropdownMenu(expanded = formatMenu, onDismissRequest = { formatMenu = false }) {
                         listOf("Any format", "MP3", "FLAC", "M4A", "OGG", "OPUS", "WAV").forEach { value ->
-                            DropdownMenuItem(text = { Text(value) }, onClick = { format = value; formatMenu = false })
+                            DropdownMenuItem(text = { Text(value) }, onClick = { format = value; formatMenu = false; followTop = true; resetList() })
                         }
                     }
                 }
                 Box {
-                    FilterChip(selected = bitrate > 0, onClick = { bitrateMenu = true }, shape = selectionShape(bitrate > 0), label = { Text(if (bitrate == 0) "Any bitrate" else "$bitrate+ kbps") })
+                    FilterChip(selected = bitrate > 0, onClick = { bitrateMenu = true }, shape = MaterialTheme.shapes.extraLarge, label = { Text(if (bitrate == 0) "Any bitrate" else "$bitrate+ kbps") })
                     DropdownMenu(expanded = bitrateMenu, onDismissRequest = { bitrateMenu = false }) {
                         listOf(0, 128, 192, 256, 320).forEach { value ->
-                            DropdownMenuItem(text = { Text(if (value == 0) "Any bitrate" else "$value+ kbps") }, onClick = { bitrate = value; bitrateMenu = false })
+                            DropdownMenuItem(text = { Text(if (value == 0) "Any bitrate" else "$value+ kbps") }, onClick = { bitrate = value; bitrateMenu = false; followTop = true; resetList() })
                         }
                     }
                 }
-                FilterChip(selected = freeSlot, onClick = { freeSlot = !freeSlot }, shape = selectionShape(freeSlot), label = { Text("Free slot") })
-                FilterChip(selected = speedSort, onClick = { speedSort = !speedSort }, shape = selectionShape(speedSort),
-                    label = { Text(if (speedSort) "Fastest first" else "Name A–Z") })
+                FilterChip(selected = freeSlot, onClick = { freeSlot = !freeSlot; followTop = true; resetList() }, shape = MaterialTheme.shapes.extraLarge, label = { Text("Free slot") })
             }
-            if (results.isNotEmpty()) Text("${results.size} folders", Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.labelMedium)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(countLabel(results.size, "folder"), Modifier.weight(1f), style = MaterialTheme.typography.labelMedium)
+                FilterChip(selected = speedSort, onClick = { speedSort = !speedSort; followTop = true; resetList() },
+                    shape = MaterialTheme.shapes.extraLarge, label = { Text(if (speedSort) "Fastest first" else "Name A–Z") })
+            }
+            if (search.error != null && results.isNotEmpty()) {
+                Text(search.error!!, Modifier.padding(bottom = 6.dp), style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error)
+            }
             when {
                 search.error != null && results.isEmpty() -> StateMessage("Search unavailable", search.error!!)
                 search.searching && results.isEmpty() -> Column(Modifier.padding(vertical = 24.dp)) {
@@ -156,17 +181,20 @@ fun SearchScreen(service: SoulseekService?, openLink: (String) -> Unit, openFold
                     if (connection.state != "Connected") "Connect in Settings to start searching." else if (search.token == null) "Search across the Soulseek network." else "Try a different search or loosen your filters."
                 )
                 else -> LazyColumn(state = listState, contentPadding = PaddingValues(bottom = 88.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     items(results, key = { folderKey(it.folder) }) { result ->
                         Card(onClick = { selected = result.folder }, modifier = Modifier.fillMaxWidth()
                             .animateItem(placementSpec = MaterialTheme.motionScheme.defaultSpatialSpec()),
-                            shape = MaterialTheme.shapes.extraLarge) {
-                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(result.folder.name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                Text(result.folder.user, style = MaterialTheme.typography.bodyMedium)
-                                StatusPill(result.formatBadge())
-                                Text("${result.files.size} files · ${Formatter.formatFileSize(context, result.uploadSpeed.coerceAtLeast(0))}/s${if (result.hasSlot) " · Free slot" else ""}",
-                                    style = MaterialTheme.typography.bodySmall)
+                            shape = MaterialTheme.shapes.large) {
+                            Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text(result.folder.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(result.folder.subtitle, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    itemVerticalAlignment = Alignment.CenterVertically) {
+                                    StatusPill(result.formatBadge())
+                                    Text("${countLabel(result.files.size, "file")} · ${Formatter.formatFileSize(context, result.uploadSpeed.coerceAtLeast(0))}/s${if (result.hasSlot) " · Free slot" else ""}",
+                                        style = MaterialTheme.typography.labelSmall)
+                                }
                             }
                         }
                     }
@@ -179,41 +207,75 @@ fun SearchScreen(service: SoulseekService?, openLink: (String) -> Unit, openFold
             },
             MenuAction("Open Soulseek link", R.drawable.ic_link) { showLink = true }
         ), Modifier.align(Alignment.BottomEnd).padding(bottom = 16.dp))
+        SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(bottom = 72.dp))
     }
 }
+
+fun countLabel(count: Int, noun: String) = "$count $noun${if (count == 1) "" else "s"}"
 
 fun folderKey(folder: RemoteFolder) = "${folder.user.length}:${folder.user}${folder.path}"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SearchFolderSheet(result: SearchFolder, service: SoulseekService?, onBrowse: () -> Unit, onClose: () -> Unit) {
+private fun SearchFolderSheet(result: SearchFolder, service: SoulseekService?, onBrowse: () -> Unit, onClose: () -> Unit, onFolderDownload: () -> Unit) {
     val context = LocalContext.current
-    ModalBottomSheet(onDismissRequest = onClose) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(result.folder.name, style = MaterialTheme.typography.headlineSmall)
-            Text(result.folder.user, style = MaterialTheme.typography.bodyMedium)
-            StatusPill(result.formatBadge())
-            val duration = result.files.sumOf { it.duration?.toLong() ?: 0 }
-            Text("${result.files.size} matched files · ${Formatter.formatFileSize(context, result.files.sumOf { it.size })}" +
-                if (duration > 0) " · ${duration / 60}m ${duration % 60}s" else "", style = MaterialTheme.typography.bodyMedium)
-            Button(onClick = { service?.bridge?.downloadFolder(result.folder.user, result.folder.path); onClose() },
-                enabled = service != null && result.folder.path.isNotEmpty(), modifier = Modifier.fillMaxWidth()) { Text("Download folder") }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = onBrowse, modifier = Modifier.weight(1f)) { Text("Browse files") }
-                TextButton(onClick = onClose) { Text("Close") }
-            }
-            HorizontalDivider()
-            LazyColumn(Modifier.heightIn(max = 360.dp), contentPadding = PaddingValues(bottom = 24.dp)) {
-                items(result.files, key = { it.path }) { file ->
-                    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text(file.path.substringAfterLast('\\'), style = MaterialTheme.typography.bodyLarge)
-                            Text("${file.qualityLabel()} · ${Formatter.formatFileSize(context, file.size)}", style = MaterialTheme.typography.bodySmall)
-                        }
-                        TextButton(onClick = { service?.bridge?.download(result.folder.user, file.path, file.size) }, enabled = service != null) { Text("Download") }
+    val transfers by (service?.transfers ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsState()
+    val byPath = remember(transfers, result.folder.user) {
+        transfers.filter { it.direction == "download" && it.user == result.folder.user }.associateBy { it.path }
+    }
+    var requested by remember { mutableStateOf(emptySet<String>()) }
+    val scope = rememberCoroutineScope()
+    ModalBottomSheet(onDismissRequest = onClose, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        LazyColumn(Modifier.fillMaxWidth(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 20.dp)) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(result.folder.name, style = MaterialTheme.typography.titleLarge)
+                    Text(result.folder.user, style = MaterialTheme.typography.bodyMedium)
+                    val parent = result.folder.path.substringBeforeLast('\\', "")
+                    if (parent.isNotEmpty()) Text(parent, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    StatusPill(result.formatBadge())
+                    val duration = result.files.sumOf { it.duration?.toLong() ?: 0 }
+                    Text("${result.files.size} matched ${if (result.files.size == 1) "file" else "files"} · ${Formatter.formatFileSize(context, result.files.sumOf { it.size })}" +
+                        if (duration > 0) " · ${duration / 60}m ${duration % 60}s" else "", style = MaterialTheme.typography.bodyMedium)
+                    Text("Folder download requests all files in the remote folder.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Button(onClick = onFolderDownload, enabled = service != null && result.folder.path.isNotEmpty(), modifier = Modifier.fillMaxWidth()) { Text("Download folder") }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = onBrowse, modifier = Modifier.weight(1f)) { Text("Browse files") }
+                        TextButton(onClick = onClose) { Text("Close") }
                     }
                     HorizontalDivider()
                 }
+            }
+            items(result.files, key = { it.path }) { file ->
+                val transfer = byPath[file.path]
+                val waiting = file.path in requested
+                val status = transfer?.status
+                val canRetry = status != null && status !in setOf("Finished", "Transferring", "Getting status") && !status.startsWith("Queued")
+                val action = when {
+                    waiting -> "Requested"
+                    status == null -> "Download"
+                    status == "Finished" -> "Downloaded"
+                    status == "Paused" -> "Resume"
+                    canRetry -> "Retry"
+                    status == "Transferring" -> "Downloading"
+                    else -> "Queued"
+                }
+                Row(Modifier.fillMaxWidth().padding(vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(file.path.substringAfterLast('\\'), style = MaterialTheme.typography.bodyMedium)
+                        Text("${file.qualityLabel()} · ${Formatter.formatFileSize(context, file.size)}", style = MaterialTheme.typography.bodySmall)
+                    }
+                    TextButton(onClick = {
+                        requested = requested + file.path
+                        if (canRetry) service?.bridge?.transferAction("download", result.folder.user, file.path, "retry")
+                        else service?.bridge?.download(result.folder.user, file.path, file.size)
+                        scope.launch {
+                            kotlinx.coroutines.delay(2000)
+                            requested = requested - file.path
+                        }
+                    }, enabled = service != null && !waiting && (status == null || canRetry)) { Text(action) }
+                }
+                HorizontalDivider()
             }
         }
     }

@@ -1,0 +1,67 @@
+--- a/pynicotine/transfers.py
++++ b/pynicotine/transfers.py
+@@ -433,7 +433,7 @@
+         if status:
+             transfer.status = status
+ 
+-            if status not in {TransferStatus.FINISHED, TransferStatus.FILTERED, TransferStatus.PAUSED}:
++            if status not in {TransferStatus.FINISHED, TransferStatus.FILTERED, TransferStatus.PAUSED, TransferStatus.CANCELLED}:
+                 self._fail_transfer(transfer)
+ 
+         # Only attempt to unwatch user after the transfer status is fully set
+--- a/pynicotine/downloads.py
++++ b/pynicotine/downloads.py
+@@ -849,7 +849,7 @@
+         ))
+ 
+     def enqueue_download(self, username: str, virtual_path: str, folder_path=None, size: int = 0, file_attributes=None,
+-                         bypass_filter=False, paused=False) -> None:
++                         bypass_filter=False, paused=False, relocate_existing=False) -> None:
+ 
+         transfer = self.transfers.get((username, virtual_path))
+ 
+@@ -864,7 +864,11 @@
+             transfer = None
+ 
+         if transfer is not None:
+-            # Duplicate download found, stop here
++            # A folder request can update the final destination of a pending or
++            # active download; incomplete files are stored independently.
++            if relocate_existing and transfer.folder_path != folder_path:
++                transfer.folder_path = folder_path
++                self._update_transfer(transfer)
+             return
+ 
+         transfer = Transfer(
+@@ -1380,7 +1384,7 @@
+         if core.users.statuses.get(download.username) == UserStatus.OFFLINE:
+             status = TransferStatus.USER_LOGGED_OFF
+         else:
+-            status = TransferStatus.CANCELLED
++            status = TransferStatus.CONNECTION_CLOSED
+ 
+         self._abort_transfer(download, status=status)
+ 
+--- a/pynicotine/uploads.py
++++ b/pynicotine/uploads.py
+@@ -472,6 +472,11 @@
+         if self.is_upload_queued(username, virtual_path):
+             return False, TransferRejectReason.QUEUED, real_path, size
+ 
++        # A local pause or cancellation must survive a repeated peer request.
++        transfer = self.transfers.get((username, virtual_path))
++        if transfer is not None and transfer.status in {TransferStatus.PAUSED, TransferStatus.CANCELLED}:
++            return False, TransferRejectReason.CANCELLED, real_path, size
++
+         # Are we waiting for existing uploads to finish?
+         if self.pending_shutdown:
+             return False, TransferRejectReason.PENDING_SHUTDOWN, real_path, size
+@@ -1287,7 +1292,7 @@
+         if core.users.statuses.get(upload.username) == UserStatus.OFFLINE:
+             status = TransferStatus.USER_LOGGED_OFF
+         else:
+-            status = TransferStatus.CANCELLED
++            status = TransferStatus.CONNECTION_CLOSED
+ 
+             # Transfer ended abruptly. Tell the peer to re-queue the file. If the transfer was
+             # intentionally cancelled, the peer should ignore this message.

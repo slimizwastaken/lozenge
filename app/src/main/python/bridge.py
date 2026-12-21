@@ -149,7 +149,8 @@ def _folder_contents(message):
             if not item.path or "\\" in item.path or "/" in item.path:
                 continue
             core.downloads.enqueue_download(message.username, folder + "\\" + item.path,
-                                            folder_path=destination, size=item.size, file_attributes=item.attributes)
+                                            folder_path=destination, size=item.size, file_attributes=item.attributes,
+                                            relocate_existing=True)
             count += 1
     if count:
         _persist_downloads()
@@ -199,7 +200,7 @@ def _transfer_removed(transfer, direction):
 
 def _upload_denied(message):
     transfer = core.downloads.transfers.get((message.username, message.file_path))
-    if transfer is None:
+    if transfer is None or transfer.status in (TransferStatus.CANCELLED, TransferStatus.FINISHED):
         return
     reason = message.reason or ""
     key = ("download", message.username, message.file_path)
@@ -377,7 +378,9 @@ def search(query):
 
 
 def download(user, path, size):
-    core.downloads.enqueue_download(user, path, size=int(size))
+    folder = path.rpartition("\\")[0]
+    destination = core.downloads.get_folder_destination(user, folder) if folder else None
+    core.downloads.enqueue_download(user, path, folder_path=destination, size=int(size))
     _persist_downloads()
 
 
@@ -467,7 +470,13 @@ def clear_queue(direction, completed_only):
 
 
 def browse(user):
+    # Only the browse currently shown by Lozenge needs a retained core record.
+    core.userbrowse.remove_all_users()
     core.userbrowse.browse_user(user, new_request=True)
+
+
+def cancel_browse(user):
+    core.userbrowse.remove_user(user)
 
 
 def set_limits(download_limit, upload_limit):
