@@ -21,112 +21,201 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextOverflow
+import java.util.Locale
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+data class RemoteFolder(val user: String, val path: String) {
+    val name: String get() = path.substringAfterLast('\\').ifEmpty { "Shared files" }
+}
+
+private data class SearchFolder(
+    val folder: RemoteFolder,
+    val files: List<SoulseekEvent.SearchFile>,
+    val uploadSpeed: Long,
+    val hasSlot: Boolean
+)
+
+private fun SoulseekEvent.SearchFile.formatName() =
+    path.substringAfterLast('.', "").uppercase(Locale.ROOT).ifEmpty { "FILE" }
+
+private fun SoulseekEvent.SearchFile.qualityLabel(): String {
+    val format = formatName()
+    val details = when (format) {
+        "FLAC" -> listOfNotNull(bitDepth?.takeIf { it > 0 }?.let { "$it-bit" },
+            sampleRate?.takeIf { it > 0 }?.let { "${it / 1000.0} kHz" }).joinToString(" / ")
+        "MP3" -> listOfNotNull(bitrate?.takeIf { it > 0 }?.let { "$it kbps" },
+            "VBR".takeIf { vbr }).joinToString(" ")
+        else -> bitrate?.takeIf { it > 0 }?.let { "$it kbps" }.orEmpty()
+    }
+    return listOf(format, details).filter { it.isNotEmpty() }.joinToString(" ")
+}
+
+private fun SearchFolder.formatBadge(): String {
+    val formats = files.groupBy { it.formatName() }
+    val dominant = formats.maxByOrNull { it.value.size }?.value.orEmpty()
+    val quality = dominant.groupingBy { it.qualityLabel() }.eachCount().maxByOrNull { it.value }?.key.orEmpty()
+    return if (formats.size > 1) "$quality · Mixed" else quality
+}
+
 @Composable
-fun SearchScreen(service: SoulseekService?, openLink: (String) -> Unit) {
+fun StatusPill(text: String, modifier: Modifier = Modifier) {
+    Surface(modifier = modifier, shape = MaterialTheme.shapes.extraLarge,
+        color = MaterialTheme.colorScheme.secondaryContainer) {
+        Text(text, Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            style = MaterialTheme.typography.labelMedium)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+fun SearchScreen(service: SoulseekService?, openLink: (String) -> Unit, openFolder: (RemoteFolder) -> Unit) {
     var query by rememberSaveable { mutableStateOf("") }
     var format by rememberSaveable { mutableStateOf("Any format") }
     var bitrate by rememberSaveable { mutableIntStateOf(0) }
     var freeSlot by rememberSaveable { mutableStateOf(false) }
+    var speedSort by rememberSaveable { mutableStateOf(true) }
     var formatMenu by remember { mutableStateOf(false) }
     var bitrateMenu by remember { mutableStateOf(false) }
     var showLink by remember { mutableStateOf(false) }
     var link by rememberSaveable { mutableStateOf("") }
+    var selected by remember { mutableStateOf<RemoteFolder?>(null) }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val focusRequester = remember { FocusRequester() }
     val search by (service?.searchState ?: remember { kotlinx.coroutines.flow.MutableStateFlow(SearchState()) }).collectAsState()
     val connection by (service?.bridge?.state ?: remember { kotlinx.coroutines.flow.MutableStateFlow(SoulseekEvent.Connection("Starting")) }).collectAsState()
-    val results = remember(search.results, format, bitrate, freeSlot) {
-        search.results.filter { !freeSlot || it.slot }.flatMap { result ->
-            result.files.filter { file ->
-                (format == "Any format" || file.path.substringAfterLast('.', "").equals(format, true)) &&
-                    (bitrate == 0 || (file.bitrate ?: 0) >= bitrate)
-            }.map { result.user to it }
-        }.distinctBy { it.first to it.second.path }.groupBy({ it.first }, { it.second })
+    val results = remember(search.results, format, bitrate, freeSlot, speedSort) {
+        val groups = search.results.filter { !freeSlot || it.slot }.flatMap { result ->
+            result.files.map { file ->
+                RemoteFolder(result.user, file.path.substringBeforeLast('\\', "")) to (result to file)
+            }
+        }.groupBy({ it.first }, { it.second }).mapNotNull { (folder, entries) ->
+            val files = entries.map { it.second }.distinctBy { it.path }
+            if (files.none { file ->
+                    (format == "Any format" || file.formatName().equals(format, true)) &&
+                        (bitrate == 0 || (file.bitrate ?: 0) >= bitrate)
+                }) null
+            else SearchFolder(folder, files, entries.maxOf { it.first.uploadSpeed }, entries.any { it.first.slot })
+        }
+        if (speedSort) groups.sortedWith(compareByDescending<SearchFolder> { it.uploadSpeed }.thenBy { it.folder.name.lowercase() })
+        else groups.sortedBy { it.folder.name.lowercase() }
     }
     val context = LocalContext.current
+    val atTop by remember { derivedStateOf { listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0 } }
     if (showLink) AlertDialog(onDismissRequest = { showLink = false }, title = { Text("Open Soulseek link") },
         text = { OutlinedTextField(link, { link = it }, singleLine = true, label = { Text("slsk://username/folder") }) },
         confirmButton = { TextButton(onClick = { showLink = false; openLink(link.trim()) }, enabled = link.isNotBlank()) { Text("Open") } },
         dismissButton = { TextButton(onClick = { showLink = false }) { Text("Cancel") } })
-    Box(Modifier.fillMaxSize()) {
-    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
-        Spacer(Modifier.height(16.dp))
-        ScreenTitle("Search")
-        Spacer(Modifier.height(8.dp))
-        OutlinedTextField(value = query, onValueChange = { query = it }, modifier = Modifier.fillMaxWidth().focusRequester(focusRequester),
-            singleLine = true, label = { Text("Search Soulseek") },
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            keyboardActions = KeyboardActions(onSearch = { if (query.isNotBlank()) service?.search(query.trim()) }),
-            trailingIcon = { TextButton(onClick = { service?.search(query.trim()) }, enabled = query.isNotBlank() && service != null) { Text("Go") } })
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Box {
-                FilterChip(selected = format != "Any format", onClick = { formatMenu = true }, shape = selectionShape(format != "Any format"), label = { Text(format) })
-                DropdownMenu(expanded = formatMenu, onDismissRequest = { formatMenu = false }) {
-                    listOf("Any format", "MP3", "FLAC", "M4A", "OGG", "OPUS", "WAV").forEach { value ->
-                        DropdownMenuItem(text = { Text(value) }, onClick = { format = value; formatMenu = false })
-                    }
-                }
-            }
-            Box {
-                FilterChip(selected = bitrate > 0, onClick = { bitrateMenu = true }, shape = selectionShape(bitrate > 0), label = { Text(if (bitrate == 0) "Any bitrate" else "$bitrate+ kbps") })
-                DropdownMenu(expanded = bitrateMenu, onDismissRequest = { bitrateMenu = false }) {
-                    listOf(0, 128, 192, 256, 320).forEach { value ->
-                        DropdownMenuItem(text = { Text(if (value == 0) "Any bitrate" else "$value+ kbps") }, onClick = { bitrate = value; bitrateMenu = false })
-                    }
-                }
-            }
-            FilterChip(selected = freeSlot, onClick = { freeSlot = !freeSlot }, shape = selectionShape(freeSlot), label = { Text("Free slot") })
-        }
-        HorizontalDivider()
-        when {
-            search.error != null -> StateMessage("Search unavailable", search.error!!)
-            search.searching && results.isEmpty() -> Column(Modifier.padding(vertical = 24.dp)) {
-                LoadingIndicator(Modifier.size(32.dp)); Spacer(Modifier.height(12.dp)); Text("Waiting for results…")
-            }
-            results.isEmpty() -> StateMessage(
-                if (search.token == null) "Find music and files" else "No matching results",
-                if (connection.state != "Connected") "Connect in Settings to start searching." else if (search.token == null) "Search across the Soulseek network." else "Try a different search or loosen your filters."
-            )
-            else -> LazyColumn(state = listState, contentPadding = PaddingValues(bottom = 88.dp)) {
-                results.forEach { (user, files) ->
-                    item(key = "user:$user") { Text(user, Modifier.animateItem(placementSpec = MaterialTheme.motionScheme.defaultSpatialSpec()).padding(top = 16.dp, bottom = 4.dp), style = MaterialTheme.typography.titleMedium) }
-                    files.groupBy { it.path.substringBeforeLast('\\', "") }.forEach { (folder, folderFiles) ->
-                        item(key = "folder:$user:$folder") {
-                            Row(Modifier.animateItem(placementSpec = MaterialTheme.motionScheme.defaultSpatialSpec()).fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text(folder.ifEmpty { "Shared files" }, Modifier.weight(1f).padding(vertical = 8.dp), style = MaterialTheme.typography.labelMedium)
-                                TextButton(onClick = { service?.bridge?.downloadFolder(user, folder) }, enabled = folder.isNotEmpty()) { Text("Folder ↓") }
-                            }
-                        }
-                        items(folderFiles, key = { "file:$user:${it.path}" }) { file ->
-                            val duration = file.duration?.let { "%d:%02d".format(it / 60, it % 60) } ?: "—"
-                            val details = "${Formatter.formatFileSize(context, file.size)} · ${file.bitrate?.let { "$it kbps" } ?: "— kbps"} · $duration"
-                            Row(Modifier.animateItem(placementSpec = MaterialTheme.motionScheme.defaultSpatialSpec()).fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
-                                    Text(file.path.substringAfterLast('\\'), style = MaterialTheme.typography.bodyMedium)
-                                    Text(details, style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"))
-                                }
-                                TextButton(onClick = { service?.bridge?.download(user, file.path, file.size) }) { Text("↓") }
-                            }
-                            HorizontalDivider()
-                        }
-                    }
-                }
-            }
-        }
+    results.firstOrNull { it.folder == selected }?.let { result ->
+        SearchFolderSheet(result, service, onBrowse = { selected = null; openFolder(result.folder) }, onClose = { selected = null })
     }
-    ExpressiveActions(listOf(
-        MenuAction("New search", R.drawable.ic_search, listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
-            scope.launch { listState.animateScrollToItem(0); query = ""; focusRequester.requestFocus() }
-        },
-        MenuAction("Open Soulseek link", R.drawable.ic_link) { showLink = true }
-    ), Modifier.align(Alignment.BottomEnd).padding(bottom = 16.dp))
+    Box(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+            Spacer(Modifier.height(16.dp))
+            ScreenTitle("Search")
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(value = query, onValueChange = { query = it },
+                modifier = Modifier.fillMaxWidth().focusRequester(focusRequester),
+                shape = MaterialTheme.shapes.extraLarge, singleLine = true, label = { Text("Search Soulseek") },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { if (query.isNotBlank()) { selected = null; service?.search(query.trim()) } }),
+                trailingIcon = { TextButton(onClick = { selected = null; service?.search(query.trim()) }, enabled = query.isNotBlank() && service != null) { Text("Go") } })
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box {
+                    FilterChip(selected = format != "Any format", onClick = { formatMenu = true }, shape = selectionShape(format != "Any format"), label = { Text(format) })
+                    DropdownMenu(expanded = formatMenu, onDismissRequest = { formatMenu = false }) {
+                        listOf("Any format", "MP3", "FLAC", "M4A", "OGG", "OPUS", "WAV").forEach { value ->
+                            DropdownMenuItem(text = { Text(value) }, onClick = { format = value; formatMenu = false })
+                        }
+                    }
+                }
+                Box {
+                    FilterChip(selected = bitrate > 0, onClick = { bitrateMenu = true }, shape = selectionShape(bitrate > 0), label = { Text(if (bitrate == 0) "Any bitrate" else "$bitrate+ kbps") })
+                    DropdownMenu(expanded = bitrateMenu, onDismissRequest = { bitrateMenu = false }) {
+                        listOf(0, 128, 192, 256, 320).forEach { value ->
+                            DropdownMenuItem(text = { Text(if (value == 0) "Any bitrate" else "$value+ kbps") }, onClick = { bitrate = value; bitrateMenu = false })
+                        }
+                    }
+                }
+                FilterChip(selected = freeSlot, onClick = { freeSlot = !freeSlot }, shape = selectionShape(freeSlot), label = { Text("Free slot") })
+                FilterChip(selected = speedSort, onClick = { speedSort = !speedSort }, shape = selectionShape(speedSort),
+                    label = { Text(if (speedSort) "Fastest first" else "Name A–Z") })
+            }
+            if (results.isNotEmpty()) Text("${results.size} folders", Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.labelMedium)
+            when {
+                search.error != null && results.isEmpty() -> StateMessage("Search unavailable", search.error!!)
+                search.searching && results.isEmpty() -> Column(Modifier.padding(vertical = 24.dp)) {
+                    LoadingIndicator(Modifier.size(32.dp)); Spacer(Modifier.height(12.dp)); Text("Waiting for results…")
+                }
+                results.isEmpty() -> StateMessage(
+                    if (search.token == null) "Find music and files" else "No matching results",
+                    if (connection.state != "Connected") "Connect in Settings to start searching." else if (search.token == null) "Search across the Soulseek network." else "Try a different search or loosen your filters."
+                )
+                else -> LazyColumn(state = listState, contentPadding = PaddingValues(bottom = 88.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(results, key = { folderKey(it.folder) }) { result ->
+                        Card(onClick = { selected = result.folder }, modifier = Modifier.fillMaxWidth()
+                            .animateItem(placementSpec = MaterialTheme.motionScheme.defaultSpatialSpec()),
+                            shape = MaterialTheme.shapes.extraLarge) {
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(result.folder.name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Text(result.folder.user, style = MaterialTheme.typography.bodyMedium)
+                                StatusPill(result.formatBadge())
+                                Text("${result.files.size} files · ${Formatter.formatFileSize(context, result.uploadSpeed.coerceAtLeast(0))}/s${if (result.hasSlot) " · Free slot" else ""}",
+                                    style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ExpressiveActions(listOf(
+            MenuAction("New search", R.drawable.ic_search, !atTop) {
+                scope.launch { listState.animateScrollToItem(0); query = ""; focusRequester.requestFocus() }
+            },
+            MenuAction("Open Soulseek link", R.drawable.ic_link) { showLink = true }
+        ), Modifier.align(Alignment.BottomEnd).padding(bottom = 16.dp))
+    }
+}
+
+fun folderKey(folder: RemoteFolder) = "${folder.user.length}:${folder.user}${folder.path}"
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SearchFolderSheet(result: SearchFolder, service: SoulseekService?, onBrowse: () -> Unit, onClose: () -> Unit) {
+    val context = LocalContext.current
+    ModalBottomSheet(onDismissRequest = onClose) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(result.folder.name, style = MaterialTheme.typography.headlineSmall)
+            Text(result.folder.user, style = MaterialTheme.typography.bodyMedium)
+            StatusPill(result.formatBadge())
+            val duration = result.files.sumOf { it.duration?.toLong() ?: 0 }
+            Text("${result.files.size} matched files · ${Formatter.formatFileSize(context, result.files.sumOf { it.size })}" +
+                if (duration > 0) " · ${duration / 60}m ${duration % 60}s" else "", style = MaterialTheme.typography.bodyMedium)
+            Button(onClick = { service?.bridge?.downloadFolder(result.folder.user, result.folder.path); onClose() },
+                enabled = service != null && result.folder.path.isNotEmpty(), modifier = Modifier.fillMaxWidth()) { Text("Download folder") }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = onBrowse, modifier = Modifier.weight(1f)) { Text("Browse files") }
+                TextButton(onClick = onClose) { Text("Close") }
+            }
+            HorizontalDivider()
+            LazyColumn(Modifier.heightIn(max = 360.dp), contentPadding = PaddingValues(bottom = 24.dp)) {
+                items(result.files, key = { it.path }) { file ->
+                    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(file.path.substringAfterLast('\\'), style = MaterialTheme.typography.bodyLarge)
+                            Text("${file.qualityLabel()} · ${Formatter.formatFileSize(context, file.size)}", style = MaterialTheme.typography.bodySmall)
+                        }
+                        TextButton(onClick = { service?.bridge?.download(result.folder.user, file.path, file.size) }, enabled = service != null) { Text("Download") }
+                    }
+                    HorizontalDivider()
+                }
+            }
+        }
     }
 }
 

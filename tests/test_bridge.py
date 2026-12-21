@@ -1,6 +1,8 @@
 import json
 import os
 import tempfile
+import struct
+import zlib
 from queue import SimpleQueue
 from threading import Event, Thread
 import unittest
@@ -9,6 +11,7 @@ from unittest.mock import Mock, patch
 
 import bridge
 from pynicotine.transfers import TransferStatus
+from pynicotine.slskmessages import FileSearchResponse, MessageParser, SharedFileListResponse
 
 
 class Transfer(SimpleNamespace):
@@ -26,7 +29,7 @@ class BridgeTests(unittest.TestCase):
         bridge._want_connection = False
         self.transfer = Transfer(username="peer", virtual_path="Music\\track.flac", status=TransferStatus.QUEUED,
                                         size=100, current_byte_offset=20, speed=0, time_left=0, queue_position=0)
-        self.downloads = SimpleNamespace(transfers={"peerMusic\\track.flac": self.transfer}, abort_downloads=self.abort)
+        self.downloads = SimpleNamespace(transfers={("peer", "Music\\track.flac"): self.transfer}, abort_downloads=self.abort)
         self.core = SimpleNamespace(downloads=self.downloads)
 
     def abort(self, transfers, status):
@@ -38,6 +41,15 @@ class BridgeTests(unittest.TestCase):
 
     def event(self):
         return json.loads(bridge._pending[-1])
+
+    def test_peer_file_and_folder_counts_are_bounded(self):
+        header = struct.pack("<I", 4) + b"peer" + struct.pack("<II", 42, 2501)
+        parser = MessageParser(memoryview(zlib.compress(header)), allowed_ids={42})
+        with self.assertRaisesRegex(ValueError, "Too many files"):
+            FileSearchResponse.unpack(parser)
+        parser = MessageParser(memoryview(zlib.compress(struct.pack("<I", 10001))))
+        with self.assertRaisesRegex(ValueError, "Too many folders"):
+            SharedFileListResponse.unpack(parser)
 
     def test_full_queue_stays_queued_with_explanation(self):
         with patch.object(bridge, "core", self.core):

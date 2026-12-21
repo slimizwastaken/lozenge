@@ -96,7 +96,6 @@ class SoulseekService : Service() {
                     is SoulseekEvent.Error -> {
                         mutableSearch.value = mutableSearch.value.copy(searching = false, error = event.message)
                         mutableSettingsMessage.value = event.message
-                        pendingShare = null
                     }
                     is SoulseekEvent.Transfer -> {
                         mutableTransfers.value = mutableTransfers.value.filterNot {
@@ -106,11 +105,35 @@ class SoulseekService : Service() {
                         mutableSettings.value?.let { exportFinished(event, it) }
                         stopIfIdle()
                     }
+                    is SoulseekEvent.TransferRemoved -> {
+                        mutableTransfers.value = mutableTransfers.value.filterNot {
+                            it.direction == event.direction && it.user == event.user && it.path == event.path
+                        }
+                        updateWakeLock()
+                        stopIfIdle()
+                    }
                     SoulseekEvent.ShareReady -> {
                         val uri = pendingShare
+                        if (uri != null) {
+                            val previous = mutableSettings.value?.shareUri.orEmpty()
+                            scope.launch {
+                                try {
+                                    checkNotNull(settingsStore).update { it.copy(shareUri = uri) }
+                                    releaseSharePermission(previous, uri)
+                                    mutableSettingsMessage.value = if (uri.isEmpty()) "Sharing stopped." else "Shared folder is ready."
+                                } catch (error: Exception) {
+                                    mutableSettingsMessage.value = "Could not save shared folder settings: ${error.message}"
+                                } finally {
+                                    pendingShare = null
+                                }
+                            }
+                        }
+                    }
+                    is SoulseekEvent.ShareFailed -> {
+                        val failedUri = pendingShare
                         pendingShare = null
-                        if (uri != null) saveSettings { it.copy(shareUri = uri) }
-                        mutableSettingsMessage.value = "Shared folder is ready."
+                        failedUri?.let { releaseSharePermission(it, mutableSettings.value?.shareUri.orEmpty()) }
+                        mutableSettingsMessage.value = "Could not update shared folder: ${event.message}"
                     }
                     is SoulseekEvent.Browse -> if (event.user == mutableBrowse.value.user) {
                         mutableBrowse.value = BrowseState(user = event.user, folders = event.folders, loaded = true)
@@ -223,7 +246,10 @@ class SoulseekService : Service() {
     }
 
     fun setShareFolder(uri: Uri) {
-        if (pendingShare != null) return
+        if (pendingShare != null) {
+            if (uri.toString() != mutableSettings.value?.shareUri) releaseSharePermission(uri.toString(), pendingShare.orEmpty())
+            return
+        }
         pendingShare = uri.toString()
         mutableSettingsMessage.value = "Copying and scanning the shared folder…"
         scope.launch {
@@ -232,9 +258,22 @@ class SoulseekService : Service() {
                 bridge.setShare(folder.path)
             } catch (error: Exception) {
                 pendingShare = null
+                releaseSharePermission(uri.toString(), mutableSettings.value?.shareUri.orEmpty())
                 mutableSettingsMessage.value = "Could not import shared folder: ${error.message}"
             }
         }
+    }
+
+    private fun releaseSharePermission(oldUri: String, retainedUri: String) {
+        if (oldUri.isEmpty() || oldUri == retainedUri || oldUri == mutableSettings.value?.downloadUri || oldUri == pendingShare) return
+        runCatching { contentResolver.releasePersistableUriPermission(Uri.parse(oldUri), Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+    }
+
+    fun stopSharing() {
+        if (pendingShare != null) return
+        pendingShare = ""
+        mutableSettingsMessage.value = "Stopping sharing…"
+        bridge.setShare("")
     }
 
     private fun exportFinished(transfer: SoulseekEvent.Transfer, settings: AppSettings) {

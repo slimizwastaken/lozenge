@@ -1,0 +1,371 @@
+--- a/pynicotine/transfers.py
++++ b/pynicotine/transfers.py
+@@ -86,6 +86,7 @@
+     size_changed: bool = False
+     is_backslash_path: bool = False
+     is_lowercase_path: bool = False
++    completed_path: str = ""
+ 
+ 
+ class Transfers:
+@@ -96,7 +97,7 @@
+ 
+     def __init__(self, name: str):
+ 
+-        self.transfers: dict[str, Transfer] = {}
++        self.transfers: dict[tuple[str, str], Transfer] = {}
+         self.queued_transfers: dict[Transfer, None] = {}
+         self.queued_users = defaultdict(dict)
+         self.active_users = defaultdict(dict)
+@@ -264,7 +265,7 @@
+         if not transfer_rows:
+             return
+ 
+-        allowed_statuses = {TransferStatus.PAUSED, TransferStatus.FILTERED, TransferStatus.FINISHED}
++        allowed_statuses = {TransferStatus.PAUSED, TransferStatus.FILTERED, TransferStatus.FINISHED, TransferStatus.CANCELLED}
+         normalized_paths = {}
+ 
+         for transfer_row in transfer_rows:
+@@ -346,7 +347,10 @@
+                     size=size,
+                     file_attributes=file_attributes,
+                     status=status,
+-                    current_byte_offset=current_byte_offset
++                    current_byte_offset=current_byte_offset,
++                    completed_path=(transfer_row[7].get("completed_path", "")
++                                    if num_attributes >= 8 and isinstance(transfer_row[7], dict)
++                                    and isinstance(transfer_row[7].get("completed_path"), str) else "")
+                 )
+             )
+ 
+@@ -396,7 +400,7 @@
+     # Transfer Actions #
+ 
+     def _append_transfer(self, transfer: Transfer) -> None:
+-        self.transfers[transfer.username + transfer.virtual_path] = transfer
++        self.transfers[(transfer.username, transfer.virtual_path)] = transfer
+ 
+     def _abort_transfer(self, transfer: Transfer, status=None, denied_message=None) -> None:
+ 
+@@ -515,7 +519,7 @@
+ 
+     def _clear_transfer(self, transfer: Transfer, denied_message=None) -> None:
+         self._abort_transfer(transfer, denied_message=denied_message)
+-        del self.transfers[transfer.username + transfer.virtual_path]
++        del self.transfers[(transfer.username, transfer.virtual_path)]
+ 
+     def _enqueue_transfer(self, transfer: Transfer) -> bool:
+ 
+@@ -629,7 +633,8 @@
+         for transfer in self.transfers.values():
+             yield [
+                 transfer.username, transfer.virtual_path, transfer.folder_path, transfer.status, transfer.size,
+-                transfer.current_byte_offset, transfer.file_attributes
++                transfer.current_byte_offset, transfer.file_attributes,
++                {"completed_path": transfer.completed_path}
+             ]
+ 
+     def _save_transfers_callback(self, file_handle) -> None:
+--- a/pynicotine/downloads.py
++++ b/pynicotine/downloads.py
+@@ -284,6 +284,7 @@
+             )
+             return None
+ 
++        transfer.completed_path = download_file_path
+         return download_file_path
+ 
+     # Filters/Limits #
+@@ -765,23 +766,19 @@
+         if not download_folder_path:
+             download_folder_path = self.get_default_download_folder(username)
+ 
+-        basename = self.get_download_basename(virtual_path, download_folder_path)
+-        basename_no_extension, extension = os.path.splitext(basename)
+-        download_file_path = safe_path_join(download_folder_path, basename)
+-        file_exists = False
+-        counter = 1
+-
+-        while os.path.exists(encode_path(download_file_path)):
+-            if os.stat(encode_path(download_file_path)).st_size == size:
+-                # Found a previous download with a matching file size
+-                file_exists = True
+-                break
+-
+-            basename = f"{basename_no_extension} ({counter}){extension}"
+-            download_file_path = safe_path_join(download_folder_path, basename)
+-            counter += 1
+-
+-        return download_file_path, file_exists
++        transfer = self.transfers.get((username, virtual_path))
++        if transfer and transfer.completed_path and transfer.folder_path == download_folder_path:
++            path = transfer.completed_path
++            try:
++                if (os.path.commonpath([os.path.realpath(download_folder_path), os.path.realpath(path)])
++                        == os.path.realpath(download_folder_path)
++                        and os.path.isfile(path) and os.path.getsize(path) == size):
++                    return path, True
++            except OSError:
++                pass
++
++        basename = self.get_download_basename(virtual_path, download_folder_path, avoid_conflict=True)
++        return safe_path_join(download_folder_path, basename), False
+ 
+     def get_incomplete_download_file_path(self, username: str, virtual_path: str) -> str:
+         """Returns the path to store a download while it's still
+@@ -843,7 +840,7 @@
+         self._requested_folder_token = increment_token(self._requested_folder_token)
+ 
+         core.send_message_to_network_thread(
+-            AddAllowedResponse(msg_class=FolderContentsResponse, response_id=username + folder_path)
++            AddAllowedResponse(msg_class=FolderContentsResponse, response_id=(username, folder_path))
+         )
+         core.send_message_to_peer(username, FolderContentsRequest(
+             token=self._requested_folder_token,
+@@ -854,12 +851,14 @@
+     def enqueue_download(self, username: str, virtual_path: str, folder_path=None, size: int = 0, file_attributes=None,
+                          bypass_filter=False, paused=False) -> None:
+ 
+-        transfer = self.transfers.get(username + virtual_path)
++        transfer = self.transfers.get((username, virtual_path))
+ 
+         if not folder_path:
+             folder_path = self.get_default_download_folder(username)
+ 
+-        if transfer is not None and transfer.folder_path != folder_path and transfer.status == TransferStatus.FINISHED:
++        if transfer is not None and transfer.status == TransferStatus.FINISHED and (
++                transfer.folder_path != folder_path or not self.get_complete_download_file_path(
++                    username, virtual_path, transfer.size, transfer.folder_path)[1]):
+             # Only one user + virtual path transfer possible at a time, remove the old one
+             self._clear_transfer(transfer, update_parent=False)
+             transfer = None
+@@ -1046,7 +1045,7 @@
+         folder_path = requested_folder.folder_path
+ 
+         core.send_message_to_network_thread(
+-            RemoveAllowedResponse(msg_class=FolderContentsResponse, response_id=username + folder_path)
++            RemoveAllowedResponse(msg_class=FolderContentsResponse, response_id=(username, folder_path))
+         )
+ 
+         if requested_folder.request_timer_id is None:
+@@ -1074,7 +1073,7 @@
+         folder_path = msg.folder_path
+ 
+         core.send_message_to_network_thread(
+-            RemoveAllowedResponse(msg_class=FolderContentsResponse, response_id=username + folder_path)
++            RemoveAllowedResponse(msg_class=FolderContentsResponse, response_id=(username, folder_path))
+         )
+ 
+         if username not in self._requested_folders:
+@@ -1151,11 +1150,12 @@
+ 
+             return TransferResponse(allowed=True, token=token)
+ 
+-        download = self.transfers.get(username + virtual_path)
++        download = self.transfers.get((username, virtual_path))
+         cancel_reason = TransferRejectReason.CANCELLED
+ 
+         if download is not None:
+-            if download.status == TransferStatus.FINISHED:
++            if download.status == TransferStatus.FINISHED and self.get_complete_download_file_path(
++                    username, virtual_path, download.size, download.folder_path)[1]:
+                 # SoulseekQt sends "Complete" as the reason for rejecting the download if it exists
+                 cancel_reason = TransferRejectReason.COMPLETE
+ 
+@@ -1310,7 +1310,7 @@
+ 
+         username = msg.username
+         virtual_path = msg.file_path
+-        download = self.transfers.get(username + virtual_path)
++        download = self.transfers.get((username, virtual_path))
+ 
+         if download is None:
+             return
+--- a/pynicotine/uploads.py
++++ b/pynicotine/uploads.py
+@@ -695,7 +695,7 @@
+ 
+     def enqueue_upload(self, username: str, virtual_path: str) -> None:
+ 
+-        transfer = self.transfers.get(username + virtual_path)
++        transfer = self.transfers.get((username, virtual_path))
+         real_path = core.shares.virtual2real(virtual_path)
+         is_file_shared, size = core.shares.file_is_shared(username, virtual_path, real_path)
+ 
+@@ -983,7 +983,7 @@
+ 
+             return
+ 
+-        transfer = self.transfers.get(username + virtual_path)
++        transfer = self.transfers.get((username, virtual_path))
+         folder_path = os.path.dirname(real_path)
+ 
+         if transfer is not None:
+@@ -1073,7 +1073,7 @@
+             return None
+ 
+         # All checks passed, user can queue file!
+-        transfer = self.transfers.get(username + virtual_path)
++        transfer = self.transfers.get((username, virtual_path))
+         folder_path = os.path.dirname(real_path)
+ 
+         if transfer is not None:
+--- a/pynicotine/slskmessages.py
++++ b/pynicotine/slskmessages.py
+@@ -408,7 +408,7 @@
+     """
+ 
+     msg_class: type[SlskMessage]
+-    response_id: str | int
++    response_id: str | int | tuple[str, str]
+ 
+ 
+ @dataclass(slots=True, eq=False, repr=False)
+@@ -418,7 +418,7 @@
+     """
+ 
+     msg_class: type[SlskMessage]
+-    response_id: str | int
++    response_id: str | int | tuple[str, str]
+ 
+ 
+ # Network Messages #
+@@ -448,12 +448,14 @@
+ class MessageParser:
+ 
+     def __init__(
+-        self, content: memoryview, source: str | None = None, allowed_ids: set[str | int] | None = None
++        self, content: memoryview, source: str | None = None, allowed_ids: set[str | int | tuple[str, str]] | None = None
+     ):
+         self.content = content
+         self.source = source
+         self.allowed_ids = allowed_ids
+         self.offset = 0
++        self.files_remaining = 50000
++        self.folders_remaining = 10000
+ 
+     def has_remaining_content(self) -> bool:
+         return bool(self.content[self.offset:])
+@@ -646,8 +648,19 @@
+         self.offset += 1
+         return result
+ 
+-    def unpack_files(self) -> list[SharedFile]:
+-
++    def unpack_folder_count(self):
++        count = self.unpack_uint32()
++        if count > self.folders_remaining:
++            raise ValueError("Too many folders in response")
++        self.folders_remaining -= count
++        return count
++
++    def unpack_files(self, max_files=50000) -> list[SharedFile]:
++
++        count = self.unpack_uint32()
++        if count > min(max_files, self.files_remaining):
++            raise ValueError("Too many files in response")
++        self.files_remaining -= count
+         files = [
+             SharedFile(
+                 code=self.unpack_code(),
+@@ -656,7 +669,7 @@
+                 extension=self.skip_string(),
+                 attributes=self.unpack_file_attributes()
+             )
+-            for _ in range(self.unpack_uint32())
++            for _ in range(count)
+         ]
+ 
+         if len(files) > 1:
+@@ -3361,7 +3374,7 @@
+     @classmethod
+     def unpack(cls, parser: MessageParser) -> Self:
+         decompressor = zlib.decompressobj()
+-        max_uncompressed_size = 2147483648  # 2 GiB total
++        max_uncompressed_size = 33554432  # 32 MiB mobile share list limit
+         parser.content = memoryview(decompressor.decompress(parser.content, max_uncompressed_size))
+ 
+         if not decompressor.eof:
+@@ -3373,7 +3386,7 @@
+                 parser.unpack_string(),  # folder_path
+                 parser.unpack_files()
+             )
+-            for _ in range(parser.unpack_uint32())
++            for _ in range(parser.unpack_folder_count())
+         ]
+         if len(msg.public_folders) > 1:
+             msg.public_folders.sort(key=itemgetter(0))
+@@ -3389,7 +3402,7 @@
+                 parser.unpack_string(),  # folder_path
+                 parser.unpack_files()
+             )
+-            for _ in range(parser.unpack_uint32())
++            for _ in range(parser.unpack_folder_count())
+         ]
+         if len(msg.private_folders) > 1:
+             msg.private_folders.sort(key=itemgetter(0))
+@@ -3475,7 +3488,7 @@
+         parser.content = memoryview(message_bytes)
+ 
+         username_len = parser.unpack_uint32()
+-        max_uncompressed_size = 134217728 - username_len - 8  # 128 MiB total
++        max_uncompressed_size = 4194304 - username_len - 8  # 4 MiB search response limit
+ 
+         if max_uncompressed_size <= 0:
+             raise ValueError("Compressed message too large")
+@@ -3503,7 +3516,7 @@
+         if not decompressor.eof:
+             raise ValueError("Compressed message invalid or too large")
+ 
+-        msg.public_files = parser.unpack_files()
++        msg.public_files = parser.unpack_files(max_files=2500)
+         msg.slot_available = parser.unpack_bool()
+         msg.upload_speed = parser.unpack_uint32()
+         msg.num_queued_uploads = parser.unpack_uint32()
+@@ -3512,7 +3525,7 @@
+             msg.unknown = parser.unpack_uint32()
+ 
+         if parser.has_remaining_content():
+-            msg.private_files = parser.unpack_files()
++            msg.private_files = parser.unpack_files(max_files=2500)
+ 
+         return msg
+ 
+@@ -3654,7 +3667,7 @@
+ 
+         token = parser.unpack_uint32()
+         folder_path_len = parser.unpack_uint32()
+-        max_uncompressed_size = 134217728 - folder_path_len - 8  # 128 MiB total
++        max_uncompressed_size = 16777216 - folder_path_len - 8  # 16 MiB folder response limit
+ 
+         if max_uncompressed_size <= 0:
+             raise ValueError("Compressed message too large")
+@@ -3671,7 +3684,7 @@
+         )
+ 
+         if (parser.allowed_ids is not None and parser.source is not None
+-                and parser.source + msg.folder_path not in parser.allowed_ids):
++                and (parser.source, msg.folder_path) not in parser.allowed_ids):
+             msg.propagate = False
+             return msg
+ 
+@@ -3684,7 +3697,7 @@
+ 
+         msg.folders = [
+             (parser.unpack_string(), parser.unpack_files())
+-            for _ in range(parser.unpack_uint32())
++            for _ in range(parser.unpack_folder_count())
+         ]
+         return msg
+ 
+--- a/pynicotine/slskproto.py
++++ b/pynicotine/slskproto.py
+@@ -1953,7 +1953,7 @@
+ 
+             elif msg_class is SharedFileListResponse or msg_class is UserInfoResponse:
+                 # Larger limit since these responses can contain large file lists or user pictures
+-                max_msg_size = self.MAX_INCOMING_MESSAGE_SIZE_448M
++                max_msg_size = self.MAX_INCOMING_MESSAGE_SIZE_16M
+ 
+                 if conn.init.target_username not in self._allowed_message_responses[msg_class]:
+                     # Since these responses tend to be large, close the connection when receiving

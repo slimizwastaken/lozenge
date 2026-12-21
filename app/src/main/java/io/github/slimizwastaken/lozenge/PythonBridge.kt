@@ -16,12 +16,14 @@ sealed interface SoulseekEvent {
     data class Connection(val state: String) : SoulseekEvent
     data class SearchStarted(val token: Int) : SoulseekEvent
     data class SearchResult(val user: String, val token: Int, val files: List<SearchFile>, val slot: Boolean, val uploadSpeed: Long, val queued: Int) : SoulseekEvent
-    data class SearchFile(val path: String, val size: Long, val bitrate: Int? = null, val duration: Int? = null)
+    data class SearchFile(val path: String, val size: Long, val bitrate: Int? = null, val duration: Int? = null, val vbr: Boolean = false, val sampleRate: Int? = null, val bitDepth: Int? = null)
     data class Folder(val path: String, val files: List<SearchFile>)
     data class Speed(val download: Long, val upload: Long) : SoulseekEvent
     data class Browse(val user: String, val folders: List<Folder>) : SoulseekEvent
     data class BrowseFailed(val user: String) : SoulseekEvent
     data class Transfer(val direction: String, val user: String, val path: String, val status: String, val size: Long, val transferred: Long, val speed: Double, val eta: Long, val position: Int, val localPath: String, val detail: String = "") : SoulseekEvent
+    data class TransferRemoved(val direction: String, val user: String, val path: String) : SoulseekEvent
+    data class ShareFailed(val message: String) : SoulseekEvent
     data object ShareReady : SoulseekEvent
     data class Error(val message: String) : SoulseekEvent
 }
@@ -78,7 +80,10 @@ class PythonBridge(context: Context) {
                             (0 until files.length()).map { index -> files.getJSONObject(index).let {
                                 SoulseekEvent.SearchFile(it.getString("path"), it.getLong("size"),
                                     if (it.isNull("bitrate")) null else it.getInt("bitrate"),
-                                    if (it.isNull("duration")) null else it.getInt("duration"))
+                                    if (it.isNull("duration")) null else it.getInt("duration"),
+                                    it.optInt("vbr") == 1,
+                                    if (it.isNull("sample_rate")) null else it.getInt("sample_rate"),
+                                    if (it.isNull("bit_depth")) null else it.getInt("bit_depth"))
                             } }, json.getBoolean("slot"), json.getLong("upload_speed"), json.getInt("queued"))
                     }
                     "speed" -> SoulseekEvent.Speed(json.getLong("download"), json.getLong("upload"))
@@ -95,6 +100,8 @@ class PythonBridge(context: Context) {
                     "browse_failed" -> SoulseekEvent.BrowseFailed(json.getString("user"))
                     "transfer" -> SoulseekEvent.Transfer(json.getString("direction"), json.getString("user"), json.getString("path"),
                         json.getString("status"), json.getLong("size"), json.getLong("transferred"), json.getDouble("speed"), json.getLong("eta"), json.getInt("position"), json.getString("local_path"), json.optString("detail"))
+                    "transfer_removed" -> SoulseekEvent.TransferRemoved(json.getString("direction"), json.getString("user"), json.getString("path"))
+                    "share_failed" -> SoulseekEvent.ShareFailed(json.getString("message"))
                     "share_ready" -> SoulseekEvent.ShareReady
                     "error" -> SoulseekEvent.Error(json.getString("message"))
                     else -> SoulseekEvent.Error("Unknown event")
@@ -116,7 +123,7 @@ class PythonBridge(context: Context) {
             try { checkNotNull(module) { "Service not initialized" }.callAttr(name, *args) }
             catch (error: Exception) {
                 val detail = if (name == "connect") "Check your account and try again." else error.message
-                mutableEvents.tryEmit(SoulseekEvent.Error("$name failed: $detail"))
+                mutableEvents.tryEmit(if (name == "set_share") SoulseekEvent.ShareFailed("$name failed: $detail") else SoulseekEvent.Error("$name failed: $detail"))
             }
         }
     }
@@ -127,6 +134,8 @@ class PythonBridge(context: Context) {
     fun download(user: String, path: String, size: Long) = call("download", user, path, size.toString())
     fun downloadFolder(user: String, path: String, root: String = path) = call("download_folder", user, path, root)
     fun transferAction(direction: String, user: String, path: String, action: String) = call("transfer_action", direction, user, path, action)
+    fun transferGroupAction(direction: String, user: String, folder: String, action: String) = call("transfer_group_action", direction, user, folder, action)
+    fun clearQueue(direction: String, completedOnly: Boolean) = call("clear_queue", direction, completedOnly.toString())
     fun setLimits(download: Int, upload: Int) = call("set_limits", download.toString(), upload.toString())
     fun setShare(path: String) = call("set_share", path)
     fun browse(user: String) = call("browse", user)

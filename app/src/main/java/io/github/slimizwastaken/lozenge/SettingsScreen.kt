@@ -40,8 +40,8 @@ fun SettingsScreen(service: SoulseekService?) {
         }
     }
     val context = LocalContext.current
-    fun persist(uri: Uri): Boolean = try {
-        context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+    fun persist(uri: Uri, flags: Int): Boolean = try {
+        context.contentResolver.takePersistableUriPermission(uri, flags)
         folderError = null
         true
     } catch (error: SecurityException) {
@@ -49,15 +49,17 @@ fun SettingsScreen(service: SoulseekService?) {
         false
     }
     val downloadPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null && persist(uri)) pendingDownloadUri = uri
+        if (uri != null && persist(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)) pendingDownloadUri = uri
     }
     val sharePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null && persist(uri)) pendingShareUri = uri
+        if (uri != null && persist(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)) pendingShareUri = uri
     }
-    LaunchedEffect(service, pendingDownloadUri, pendingShareUri) {
+    LaunchedEffect(service, connection.state, pendingDownloadUri, pendingShareUri) {
         if (service != null) {
             pendingDownloadUri?.let { service.setDownloadFolder(it); pendingDownloadUri = null }
-            pendingShareUri?.let { service.setShareFolder(it); pendingShareUri = null }
+            if (connection.state != "Starting" && !connection.state.startsWith("Initialization failed")) {
+                pendingShareUri?.let { service.setShareFolder(it); pendingShareUri = null }
+            }
         }
     }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -85,7 +87,10 @@ fun SettingsScreen(service: SoulseekService?) {
             OutlinedButton(onClick = { downloadPicker.launch(null) }) { Text("Choose download folder") }
             Text(if (settings!!.shareUri.isEmpty()) "Sharing: no folder selected" else "Sharing: selected folder", style = MaterialTheme.typography.bodyMedium)
             Text("Shared files are copied into app storage when selected. Select the folder again to refresh.", style = MaterialTheme.typography.bodySmall)
-            OutlinedButton(onClick = { sharePicker.launch(null) }) { Text("Choose share folder") }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { sharePicker.launch(null) }, enabled = connection.state != "Starting") { Text("Choose share folder") }
+            OutlinedButton(onClick = { service?.stopSharing() }, enabled = connection.state != "Starting") { Text("Stop sharing") }
+        }
             HorizontalDivider()
             Text("Speed limits", style = MaterialTheme.typography.titleMedium)
             Text("KiB/s; 0 means unlimited", style = MaterialTheme.typography.bodySmall)

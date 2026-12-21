@@ -97,14 +97,17 @@ private fun SoulseekShell(service: SoulseekService?, incomingLink: String?, cons
     var selected by rememberSaveable { mutableStateOf(Destination.SEARCH) }
     var browseTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var linkError by remember { mutableStateOf<String?>(null) }
+    fun openFolder(folder: RemoteFolder) {
+        browseTarget = folder.user to folder.path
+        selected = Destination.BROWSE
+        service?.browse(folder.user)
+    }
     fun openLink(link: String) {
         val decoded = if (link.startsWith("slsk://", ignoreCase = true)) Uri.decode(link.substring(7)) else ""
         val user = decoded.substringBefore('/').trim()
         val path = decoded.substringAfter('/', "").trim('/').replace('/', '\\')
         if (user.isEmpty() || user.contains('\\')) { linkError = "Enter a valid slsk://username/path link."; return }
-        browseTarget = user to path
-        selected = Destination.BROWSE
-        service?.browse(user)
+        openFolder(RemoteFolder(user, path))
     }
     LaunchedEffect(incomingLink, service) {
         if (incomingLink != null && service != null) { openLink(incomingLink); consumed() }
@@ -143,7 +146,7 @@ private fun SoulseekShell(service: SoulseekService?, incomingLink: String?, cons
                     (fadeOut(effects) + slideOutHorizontally(spatial) { -it / 12 })
             }, label = "screen") { destination ->
                 when (destination) {
-                    Destination.SEARCH -> SearchScreen(service, ::openLink)
+                    Destination.SEARCH -> SearchScreen(service, ::openLink, ::openFolder)
                     Destination.TRANSFERS -> TransfersScreen(service)
                     Destination.BROWSE -> BrowseScreen(service, browseTarget) { browseTarget = null }
                     Destination.SETTINGS -> SettingsScreen(service)

@@ -1,3 +1,5 @@
 # Nicotine+ patches
 
-The current pinned core needs no patches. If a downstream change becomes necessary, add a numbered unified diff such as `0001-description.patch`, with paths relative to the generated Python source root (for example, `a/pynicotine/downloads.py`). The Gradle `preparePythonCore` task applies patches in filename order to its generated copy using `patch -p1`; it never modifies the submodule.
+The numbered downstream patches are applied to the Gradle-generated Python source root using `patch -p1`. The submodule remains unchanged.
+
+- `0001-mobile-transfer-identity-and-response-limits.patch` uses structured transfer identifiers, records completed file paths in transfer history, preserves cancelled queue entries, and limits incoming peer response sizes and counts for mobile devices.

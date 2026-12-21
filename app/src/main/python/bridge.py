@@ -1,5 +1,8 @@
 import json
+from ast import literal_eval
+from configparser import ConfigParser
 import os
+import shutil
 import tempfile
 import time
 from collections import deque
@@ -22,6 +25,11 @@ _save_due = None
 _login_rejected = False
 _want_connection = False
 _folder_downloads = {}
+_search_token = None
+_search_deadline = None
+_search_count = 0
+_share_root = None
+MAX_SEARCH_RESULTS = 2500
 
 
 class _ThreadEventQueue:
@@ -70,6 +78,7 @@ def _login(message):
 
 def _disconnect(message):
     global _want_connection
+    _retire_search()
     if message.manual_disconnect:
         _want_connection = False
     if _folder_downloads:
@@ -85,11 +94,28 @@ def _reconnect(_message):
         core.connect()
 
 
+def _retire_search():
+    global _search_token, _search_deadline
+    if _search_token is not None:
+        core.search.remove_search(_search_token)
+        _search_token = None
+    _search_deadline = None
+
+
 def _search_result(message):
+    global _search_count
+    if message.token != _search_token:
+        return
+    remaining = MAX_SEARCH_RESULTS - _search_count
     files = [{"path": item.path, "size": item.size, "bitrate": item.attributes.bitrate,
-              "duration": item.attributes.length} for item in message.public_files]
+              "duration": item.attributes.length, "vbr": item.attributes.vbr,
+              "sample_rate": item.attributes.sample_rate, "bit_depth": item.attributes.bit_depth}
+             for item in message.public_files[:remaining]]
+    _search_count += len(files)
     _send("search_result", user=message.username, token=message.token, files=files,
           slot=message.slot_available, upload_speed=message.upload_speed, queued=message.num_queued_uploads)
+    if _search_count >= MAX_SEARCH_RESULTS:
+        _retire_search()
 
 
 def _stats(download_bandwidth=0, upload_bandwidth=0, **_unused):
@@ -161,8 +187,18 @@ def _transfer(transfer, _update_parent, direction):
           local_path=local_path)
 
 
+def _transfer_removed(transfer, direction):
+    global _save_due
+    key = (direction, transfer.username, transfer.virtual_path)
+    _transfer_statuses.pop(key, None)
+    _transfer_notes.pop(key, None)
+    if direction == "download":
+        _save_due = time.monotonic() + 1
+    _send("transfer_removed", direction=direction, user=transfer.username, path=transfer.virtual_path)
+
+
 def _upload_denied(message):
-    transfer = core.downloads.transfers.get(message.username + message.file_path)
+    transfer = core.downloads.transfers.get((message.username, message.file_path))
     if transfer is None:
         return
     reason = message.reason or ""
@@ -211,7 +247,10 @@ def _initialize_empty_shares():
 
 
 def initialize(config_dir, data_dir, download_dir):
-    global _save_due, _login_rejected, _want_connection
+    global _save_due, _login_rejected, _want_connection, _search_token, _search_deadline, _search_count, _share_root
+    _search_token = _search_deadline = None
+    _search_count = 0
+    _share_root = os.path.join(os.path.dirname(config_dir), "shares")
     _pending.clear()
     _transfer_statuses.clear()
     _transfer_notes.clear()
@@ -243,6 +282,8 @@ def initialize(config_dir, data_dir, download_dir):
     events.connect("update-upload", lambda transfer, parent: _transfer(transfer, parent, "upload"))
     events.connect("abort-download", lambda transfer, _status, parent: _transfer(transfer, parent, "download"))
     events.connect("abort-upload", lambda transfer, _status, parent: _transfer(transfer, parent, "upload"))
+    events.connect("clear-download", lambda transfer, _parent: _transfer_removed(transfer, "download"))
+    events.connect("clear-upload", lambda transfer, _parent: _transfer_removed(transfer, "upload"))
     core.cli_rescanning = True
     core.start()
     if not _initialize_empty_shares():
@@ -251,6 +292,7 @@ def initialize(config_dir, data_dir, download_dir):
         for transfer in manager.transfers.values():
             _transfer(transfer, False, direction)
     _send("connection", state="Disconnected")
+    _cleanup_share_snapshots({os.path.realpath(path) for _, path in config.sections["transfers"]["shared"]})
 
 
 def _persist_downloads():
@@ -299,6 +341,8 @@ def poll():
             events.emit(event_name, *args, **kwargs)
             if len(_pending) >= 128:
                 break
+    if _search_deadline is not None and time.monotonic() >= _search_deadline:
+        _retire_search()
     if _save_due is not None and time.monotonic() >= _save_due:
         _persist_downloads()
     return [_pending.popleft() for _ in range(min(len(_pending), 128))]
@@ -323,8 +367,13 @@ def disconnect():
 
 
 def search(query):
+    global _search_token, _search_deadline, _search_count
+    _retire_search()
     core.search.do_search(query, SearchMode.GLOBAL)
-    _send("search_started", token=core.search._token)
+    _search_token = core.search._token
+    _search_deadline = time.monotonic() + 30
+    _search_count = 0
+    _send("search_started", token=_search_token)
 
 
 def download(user, path, size):
@@ -340,13 +389,20 @@ def download_folder(user, path, root):
     core.downloads.request_folder(user, path)
 
 
-def transfer_action(direction, user, path, action):
+def transfer_action(direction, user, path, action, persist=True):
     if action in ("retry", "cancel"):
         _transfer_notes.pop((direction, user, path), None)
     manager = core.downloads if direction == "download" else core.uploads
-    transfer = manager.transfers.get(user + path)
+    transfer = manager.transfers.get((user, path))
     if transfer is None:
         raise ValueError("Transfer is no longer available")
+    if action == "remove":
+        if direction == "download":
+            manager.clear_downloads({transfer: None})
+            _persist_downloads()
+        else:
+            manager.clear_uploads({transfer: None}, denied_message=TransferRejectReason.CANCELLED)
+        return
     if action == "pause":
         if direction == "download":
             manager.abort_downloads({transfer: None}, status=TransferStatus.PAUSED)
@@ -356,15 +412,58 @@ def transfer_action(direction, user, path, action):
         if direction == "download":
             manager.abort_downloads({transfer: None}, status=TransferStatus.CANCELLED)
         else:
-            manager.abort_uploads({transfer: None}, status=TransferStatus.CANCELLED)
+            manager.abort_uploads({transfer: None}, status=TransferStatus.CANCELLED, denied_message=TransferRejectReason.CANCELLED)
     elif action == "retry":
         if direction == "download":
             manager.retry_download(transfer)
         else:
             manager.retry_upload(transfer)
-    _transfer(transfer, False, direction)
+    if manager.transfers.get((user, path)) is transfer:
+        _transfer(transfer, False, direction)
+    if direction == "download" and persist:
+        _persist_downloads()
+
+
+def transfer_group_action(direction, user, folder, action):
+    manager = core.downloads if direction == "download" else core.uploads
+    transfers = [transfer for transfer in manager.transfers.values()
+                 if transfer.username == user and transfer.virtual_path.rpartition("\\")[0] == folder]
+    if action == "remove":
+        _clear_transfers(direction, transfers)
+        return
+    for transfer in transfers:
+        if manager.transfers.get((user, transfer.virtual_path)) is not transfer:
+            continue
+        status = transfer.status
+        banned = _transfer_notes.get((direction, user, transfer.virtual_path)) == "This user has banned you."
+        if status == TransferStatus.FINISHED:
+            continue
+        if action == "resume" and status == TransferStatus.PAUSED and not banned:
+            transfer_action(direction, user, transfer.virtual_path, "retry", persist=False)
+        elif action == "retry" and (banned or (status not in (TransferStatus.TRANSFERRING, TransferStatus.PAUSED, TransferStatus.GETTING_STATUS)
+                                             and not status.startswith("Queued"))):
+            transfer_action(direction, user, transfer.virtual_path, "retry", persist=False)
+        elif action == "pause" and status not in (TransferStatus.PAUSED, TransferStatus.CANCELLED):
+            transfer_action(direction, user, transfer.virtual_path, "pause", persist=False)
+        elif action == "cancel" and status != TransferStatus.CANCELLED:
+            transfer_action(direction, user, transfer.virtual_path, "cancel", persist=False)
     if direction == "download":
         _persist_downloads()
+
+
+def _clear_transfers(direction, transfers):
+    selected = dict.fromkeys(transfers)
+    if direction == "download":
+        core.downloads.clear_downloads(selected)
+        _persist_downloads()
+    else:
+        core.uploads.clear_uploads(selected, denied_message=TransferRejectReason.CANCELLED)
+
+
+def clear_queue(direction, completed_only):
+    manager = core.downloads if direction == "download" else core.uploads
+    _clear_transfers(direction, [transfer for transfer in manager.transfers.values()
+                                if completed_only != "true" or transfer.status == TransferStatus.FINISHED])
 
 
 def browse(user):
@@ -380,19 +479,47 @@ def set_limits(download_limit, upload_limit):
     config.write_configuration()
 
 
+def _cleanup_share_snapshots(keep):
+    if not os.path.isdir(_share_root):
+        return
+    for name in os.listdir(_share_root):
+        path = os.path.join(_share_root, name)
+        if os.path.isdir(path) and not os.path.islink(path) and os.path.realpath(path) not in keep:
+            try:
+                shutil.rmtree(path)
+            except OSError:
+                _send("error", message="Could not remove an obsolete shared folder copy.")
+
+
 def set_share(folder):
     previous = config.sections["transfers"]["shared"]
-    core.shares.close_shares(core.shares.share_dbs)
-    config.sections["transfers"]["shared"] = [("Shared", folder)]
+    if folder and (os.path.dirname(os.path.realpath(folder)) != os.path.realpath(_share_root)
+                   or not os.path.isdir(folder)):
+        _send("share_failed", message="Invalid shared folder copy")
+        return
     try:
+        core.shares.close_shares(core.shares.share_dbs)
+        config.sections["transfers"]["shared"] = [("Shared", folder)] if folder else []
         if not _initialize_empty_shares():
             raise RuntimeError("Unable to scan the shared folder")
-    except Exception:
+        config.write_configuration()
+        # Upstream reports write errors to its log. Verify the committed share list
+        # before deleting any old snapshot.
+        saved = ConfigParser(interpolation=None)
+        with open(config.config_file_path, encoding="utf-8") as handle:
+            saved.read_file(handle)
+        if literal_eval(saved.get("transfers", "shared")) != config.sections["transfers"]["shared"]:
+            raise OSError("Could not save shared folder configuration")
+    except Exception as error:
         config.sections["transfers"]["shared"] = previous
         _initialize_empty_shares()
-        raise
-    config.write_configuration()
+        config.write_configuration()
+        if folder and all(path != folder for _, path in previous):
+            shutil.rmtree(folder, ignore_errors=True)
+        _send("share_failed", message=str(error))
+        return
     _send("share_ready")
+    _cleanup_share_snapshots({os.path.realpath(folder)} if folder else set())
 
 
 def shutdown():

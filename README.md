@@ -27,7 +27,7 @@ Initialize the pinned Nicotine+ submodule after cloning:
 git submodule update --init --recursive
 ```
 
-Gradle copies its `pynicotine` package into `app/build/generated/pythonCore`, excluding the GTK UI and upstream tests, then applies any numbered patches from `patches/`. The submodule remains unchanged. The current core matches upstream commit `28516cc03df878a5ecb750bba7cb4f859012774c` and has no downstream patches.
+Gradle copies its `pynicotine` package into `app/build/generated/pythonCore`, excluding the GTK UI and upstream tests, then applies any numbered patches from `patches/`. The submodule remains unchanged. The current core matches upstream commit `28516cc03df878a5ecb750bba7cb4f859012774c` with mobile-specific downstream patches in [patches/](patches/).
 
 ```sh
 ./gradlew assembleDebug
@@ -57,7 +57,7 @@ A foreground service owns the Python runtime and Nicotine+ network thread. A sin
 
 Connect using an existing Soulseek account in Settings. Credentials and the connection preference are encrypted using DataStore, Tink, and a key protected by Android Keystore. A deliberate disconnect disables automatic reconnection; a rejected login requires user intervention. Nicotine+ handles reconnect backoff and resumes interrupted downloads when their peers are available.
 
-Downloads start in app-specific storage. When a download folder is selected, completed files are copied to the selected folder using its persisted document permission. A selected share folder is copied into app storage; select it again to refresh its contents. These copies consume device storage.
+Downloads start in app-specific storage. When a download folder is selected, completed files are copied to the selected folder using its persisted document permission. A selected share folder is copied into app storage; select it again to refresh its contents. Stop sharing or replace the folder to remove old snapshots. The active copy consumes device storage.
 
 The foreground service holds a bounded partial wake lock only during active transfers. The app does not request a battery-optimization exemption; Android Doze and foreground-service limits can pause network activity or stop background work. Open the app again to restart the service when necessary.
 
