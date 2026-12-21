@@ -109,8 +109,10 @@ fun TransfersScreen(service: SoulseekService?) {
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun FolderProgress(progress: Float, active: Boolean) {
-    if (active) LinearWavyProgressIndicator(progress = { progress.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
-    else LinearProgressIndicator(progress = { progress.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+    Box(Modifier.fillMaxWidth().height(16.dp), contentAlignment = Alignment.Center) {
+        if (active) LinearWavyProgressIndicator(progress = { progress.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+        else LinearProgressIndicator(progress = { progress.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
@@ -126,7 +128,7 @@ private fun TransferFolderSheet(group: TransferFolder, direction: String, servic
         confirmButton = { TextButton(onClick = { action("remove"); remove = false; onClose() }) { Text("Remove") } },
         dismissButton = { TextButton(onClick = { remove = false }) { Text("Keep") } })
     ModalBottomSheet(onDismissRequest = onClose, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        LazyColumn(Modifier.fillMaxWidth(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 20.dp)) {
+        LazyColumn(Modifier.fillMaxWidth().fillMaxHeight(0.9f), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 20.dp)) {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(group.folder.name, style = MaterialTheme.typography.titleLarge)
