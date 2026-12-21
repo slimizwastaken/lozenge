@@ -16,7 +16,7 @@ sealed interface SoulseekEvent {
     data class Connection(val state: String) : SoulseekEvent
     data class SearchStarted(val token: Int) : SoulseekEvent
     data class SearchResult(val user: String, val token: Int, val files: List<SearchFile>, val slot: Boolean, val uploadSpeed: Long, val queued: Int) : SoulseekEvent
-    data class SearchFile(val path: String, val size: Long, val bitrate: Int? = null, val duration: Int? = null, val vbr: Boolean = false, val sampleRate: Int? = null, val bitDepth: Int? = null)
+    data class SearchFile(val path: String, val size: Long, val bitrate: Int? = null, val duration: Int? = null, val vbr: Boolean = false, val sampleRate: Int? = null, val bitDepth: Int? = null, val relevance: Int = 0)
     data class Folder(val path: String, val files: List<SearchFile>)
     data class Speed(val download: Long, val upload: Long) : SoulseekEvent
     data class Browse(val user: String, val folders: List<Folder>) : SoulseekEvent
@@ -83,7 +83,8 @@ class PythonBridge(context: Context) {
                                     if (it.isNull("duration")) null else it.getInt("duration"),
                                     it.optInt("vbr") == 1,
                                     if (it.isNull("sample_rate")) null else it.getInt("sample_rate"),
-                                    if (it.isNull("bit_depth")) null else it.getInt("bit_depth"))
+                                    if (it.isNull("bit_depth")) null else it.getInt("bit_depth"),
+                                    it.optInt("relevance", 0))
                             } }, json.getBoolean("slot"), json.getLong("upload_speed"), json.getInt("queued"))
                     }
                     "speed" -> SoulseekEvent.Speed(json.getLong("download"), json.getLong("upload"))

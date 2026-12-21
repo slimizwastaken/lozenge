@@ -1,4 +1,6 @@
 import json
+import re
+import unicodedata
 from ast import literal_eval
 from configparser import ConfigParser
 import os
@@ -25,7 +27,10 @@ _save_due = None
 _login_rejected = False
 _want_connection = False
 _folder_downloads = {}
-_search_token = None
+_search_tokens = set()
+_search_generation = 0
+_search_original = ""
+_search_excluded = ()
 _search_deadline = None
 _search_count = 0
 _share_root = None
@@ -95,25 +100,122 @@ def _reconnect(_message):
 
 
 def _retire_search():
-    global _search_token, _search_deadline
-    if _search_token is not None:
-        core.search.remove_search(_search_token)
-        _search_token = None
+    global _search_tokens, _search_deadline
+    for token in tuple(_search_tokens):
+        core.search.remove_search(token)
+    _search_tokens.clear()
     _search_deadline = None
+
+
+def _normalize_search_text(text):
+    normalized = "".join(
+        char if unicodedata.category(char)[0] in ("L", "N", "M") else " "
+        for char in text.casefold()
+    )
+    return " ".join(normalized.split())
+
+
+def _parse_search_query(query):
+    included = []
+    excluded = []
+    for raw_term in query.split():
+        is_excluded = raw_term.startswith("-") and len(raw_term) > 1
+        term = raw_term[1:] if is_excluded else raw_term
+        normalized_terms = _normalize_search_text(term).split()
+        target = excluded if is_excluded else included
+        target.extend(normalized_terms)
+    return " ".join(included), tuple(dict.fromkeys(excluded))
+
+
+def _search_variants(query):
+    normalized, excluded = _parse_search_query(query)
+    if not normalized:
+        return (), excluded
+    without_year = " ".join(token for token in normalized.split()
+                            if not re.fullmatch(r"(?:18|19|20)\d{2}", token))
+    variants = tuple(dict.fromkeys((normalized, without_year)))
+    return tuple(variant for variant in variants if variant), excluded
+
+
+def _is_excluded_search_path(path, excluded):
+    if not excluded:
+        return False
+    path_terms = set(_normalize_search_text(path).split())
+    return any(term in path_terms for term in excluded)
+
+
+def _search_relevance(query, path):
+    """Score a file path against the user's original query for folder ranking."""
+    normalized, _excluded = _parse_search_query(query)
+    query_terms = list(dict.fromkeys(normalized.split()))
+    if not query_terms:
+        return 0
+
+    path_parts = path.replace("/", "\\").split("\\")
+    directories = [_normalize_search_text(part) for part in path_parts[:-1]]
+    folder_name = directories[-1] if directories else ""
+    parent_terms = set(" ".join(directories[:-1]).split())
+    folder_terms = folder_name.split()
+    folder_set = set(folder_terms)
+    file_terms = set(_normalize_search_text(path_parts[-1]).split())
+    matched_folder = sum(term in folder_set for term in query_terms)
+    matched_parent = sum(term in parent_terms for term in query_terms)
+    matched_file = sum(term in file_terms for term in query_terms)
+    all_in_folder = matched_folder == len(query_terms)
+    all_in_directories = matched_folder + matched_parent == len(query_terms)
+    phrase = " ".join(query_terms)
+
+    if len(query_terms) == 1:
+        term = query_terms[0]
+        if term in folder_set:
+            return 450 if re.fullmatch(r"(?:18|19|20)\d{2}", term) else 2400
+        if term in parent_terms:
+            return 280 if re.fullmatch(r"(?:18|19|20)\d{2}", term) else 1300
+        if term in file_terms:
+            return 160 if re.fullmatch(r"(?:18|19|20)\d{2}", term) else 650
+        return 0
+
+    if f" {phrase} " in f" {folder_name} ":
+        base = 12000
+    elif all_in_folder:
+        positions = [folder_terms.index(term) for term in query_terms]
+        span = max(positions) - min(positions)
+        proximity = max(0, 700 - max(0, span - len(query_terms) + 1) * 120)
+        ordered = 350 if positions == sorted(positions) else 0
+        base = 8500 + proximity + ordered
+    elif all_in_directories:
+        base = 4800
+    elif matched_folder:
+        base = matched_folder * 420
+    elif matched_parent:
+        base = matched_parent * 220
+    else:
+        base = matched_file * 100
+
+    if len(query_terms) > 1 and matched_folder + matched_parent + matched_file == 1:
+        base = min(base, 350)
+    return base
 
 
 def _search_result(message):
     global _search_count
-    if message.token != _search_token:
+    if message.token not in _search_tokens:
         return
     remaining = MAX_SEARCH_RESULTS - _search_count
-    files = [{"path": item.path, "size": item.size, "bitrate": item.attributes.bitrate,
-              "duration": item.attributes.length, "vbr": item.attributes.vbr,
-              "sample_rate": item.attributes.sample_rate, "bit_depth": item.attributes.bit_depth}
-             for item in message.public_files[:remaining]]
+    files = []
+    for item in message.public_files:
+        if _is_excluded_search_path(item.path, _search_excluded):
+            continue
+        files.append({"path": item.path, "size": item.size, "bitrate": item.attributes.bitrate,
+                      "duration": item.attributes.length, "vbr": item.attributes.vbr,
+                      "sample_rate": item.attributes.sample_rate, "bit_depth": item.attributes.bit_depth,
+                      "relevance": _search_relevance(_search_original, item.path)})
+        if len(files) >= remaining:
+            break
     _search_count += len(files)
-    _send("search_result", user=message.username, token=message.token, files=files,
-          slot=message.slot_available, upload_speed=message.upload_speed, queued=message.num_queued_uploads)
+    if files:
+        _send("search_result", user=message.username, token=_search_generation, files=files,
+              slot=message.slot_available, upload_speed=message.upload_speed, queued=message.num_queued_uploads)
     if _search_count >= MAX_SEARCH_RESULTS:
         _retire_search()
 
@@ -248,8 +350,13 @@ def _initialize_empty_shares():
 
 
 def initialize(config_dir, data_dir, download_dir):
-    global _save_due, _login_rejected, _want_connection, _search_token, _search_deadline, _search_count, _share_root
-    _search_token = _search_deadline = None
+    global _save_due, _login_rejected, _want_connection, _search_tokens, _search_generation
+    global _search_original, _search_excluded, _search_deadline, _search_count, _share_root
+    _search_tokens.clear()
+    _search_generation = 0
+    _search_original = ""
+    _search_excluded = ()
+    _search_deadline = None
     _search_count = 0
     _share_root = os.path.join(os.path.dirname(config_dir), "shares")
     _pending.clear()
@@ -368,13 +475,20 @@ def disconnect():
 
 
 def search(query):
-    global _search_token, _search_deadline, _search_count
+    global _search_generation, _search_original, _search_excluded, _search_deadline, _search_count
     _retire_search()
-    core.search.do_search(query, SearchMode.GLOBAL)
-    _search_token = core.search._token
+    variants, _search_excluded = _search_variants(query)
+    _search_original = query
+    _search_generation += 1
+    if not variants:
+        _send("error", message="Enter a search term before any exclusions.")
+        return
+    for variant in variants:
+        core.search.do_search(variant, SearchMode.GLOBAL, switch_page=False)
+        _search_tokens.add(core.search._token)
     _search_deadline = time.monotonic() + 30
     _search_count = 0
-    _send("search_started", token=_search_token)
+    _send("search_started", token=_search_generation)
 
 
 def download(user, path, size):

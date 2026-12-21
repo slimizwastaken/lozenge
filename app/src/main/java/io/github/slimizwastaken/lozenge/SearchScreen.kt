@@ -39,7 +39,8 @@ private data class SearchFolder(
     val folder: RemoteFolder,
     val files: List<SoulseekEvent.SearchFile>,
     val uploadSpeed: Long,
-    val hasSlot: Boolean
+    val hasSlot: Boolean,
+    val relevance: Int
 )
 
 private fun SoulseekEvent.SearchFile.formatName() =
@@ -80,7 +81,8 @@ fun SearchScreen(service: SoulseekService?, openLink: (String) -> Unit, openFold
     var format by rememberSaveable { mutableStateOf("Any format") }
     var bitrate by rememberSaveable { mutableIntStateOf(0) }
     var freeSlot by rememberSaveable { mutableStateOf(false) }
-    var speedSort by rememberSaveable { mutableStateOf(true) }
+    var sortMode by rememberSaveable { mutableStateOf("Most relevant") }
+    var sortMenu by remember { mutableStateOf(false) }
     var formatMenu by remember { mutableStateOf(false) }
     var bitrateMenu by remember { mutableStateOf(false) }
     var showLink by remember { mutableStateOf(false) }
@@ -93,7 +95,7 @@ fun SearchScreen(service: SoulseekService?, openLink: (String) -> Unit, openFold
     val focusRequester = remember { FocusRequester() }
     val search by (service?.searchState ?: remember { kotlinx.coroutines.flow.MutableStateFlow(SearchState()) }).collectAsState()
     val connection by (service?.bridge?.state ?: remember { kotlinx.coroutines.flow.MutableStateFlow(SoulseekEvent.Connection("Starting")) }).collectAsState()
-    val results = remember(search.results, format, bitrate, freeSlot, speedSort) {
+    val results = remember(search.results, format, bitrate, freeSlot, sortMode) {
         val groups = search.results.filter { !freeSlot || it.slot }.flatMap { result ->
             result.files.map { file ->
                 RemoteFolder(result.user, file.path.substringBeforeLast('\\', "")) to (result to file)
@@ -104,10 +106,17 @@ fun SearchScreen(service: SoulseekService?, openLink: (String) -> Unit, openFold
                     (format == "Any format" || file.formatName().equals(format, true)) &&
                         (bitrate == 0 || (file.bitrate ?: 0) >= bitrate)
                 }) null
-            else SearchFolder(folder, files, entries.maxOf { it.first.uploadSpeed }, entries.any { it.first.slot })
+            else SearchFolder(folder, files, entries.maxOf { it.first.uploadSpeed }, entries.any { it.first.slot },
+                files.maxOfOrNull { it.relevance } ?: 0)
         }
-        if (speedSort) groups.sortedWith(compareByDescending<SearchFolder> { it.uploadSpeed }.thenBy { it.folder.name.lowercase() })
-        else groups.sortedBy { it.folder.name.lowercase() }
+        when (sortMode) {
+            "Speed" -> groups.sortedWith(compareByDescending<SearchFolder> { it.uploadSpeed }.thenBy { it.folder.name.lowercase() })
+            "Name A–Z" -> groups.sortedBy { it.folder.name.lowercase() }
+            "File count" -> groups.sortedWith(compareByDescending<SearchFolder> { it.files.size }.thenBy { it.folder.name.lowercase() })
+            else -> groups.sortedWith(compareByDescending<SearchFolder> { it.relevance }
+                .thenByDescending { it.files.size }.thenByDescending { it.uploadSpeed }
+                .thenByDescending { it.hasSlot }.thenBy { it.folder.name.lowercase() })
+        }
     }
     val context = LocalContext.current
     var followTop by rememberSaveable { mutableStateOf(true) }
@@ -164,8 +173,20 @@ fun SearchScreen(service: SoulseekService?, openLink: (String) -> Unit, openFold
             }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                 Text(countLabel(results.size, "folder"), Modifier.weight(1f), style = MaterialTheme.typography.labelMedium)
-                FilterChip(selected = speedSort, onClick = { speedSort = !speedSort; followTop = true; resetList() },
-                    shape = MaterialTheme.shapes.extraLarge, label = { Text(if (speedSort) "Fastest first" else "Name A–Z") })
+                Box {
+                    FilterChip(selected = sortMode != "Most relevant", onClick = { sortMenu = true },
+                        shape = MaterialTheme.shapes.extraLarge, label = { Text(sortMode) })
+                    DropdownMenu(expanded = sortMenu, onDismissRequest = { sortMenu = false }) {
+                        listOf("Most relevant", "Speed", "Name A–Z", "File count").forEach { mode ->
+                            DropdownMenuItem(text = { Text(mode) }, onClick = {
+                                sortMode = mode
+                                sortMenu = false
+                                followTop = true
+                                resetList()
+                            })
+                        }
+                    }
+                }
             }
             if (search.error != null && results.isNotEmpty()) {
                 Text(search.error!!, Modifier.padding(bottom = 6.dp), style = MaterialTheme.typography.bodySmall,
